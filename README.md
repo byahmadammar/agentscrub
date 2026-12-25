@@ -1,17 +1,24 @@
-# AgentScrub
+<p align="center">
+  <img src="assets/banner.svg" alt="AgentScrub — Compress and redact noisy coding-agent terminal logs" width="100%" />
+</p>
 
-**Compress and redact noisy coding-agent terminal logs — save LLM context tokens and prevent accidental secret leaks.**
+<p align="center">
+  <strong>Compress and redact noisy coding-agent terminal logs — save LLM context tokens and prevent accidental secret leaks.</strong><br/>
+  <strong>اضغط ونظّف سجلات الطرفية الصاخبة لوكلاء البرمجة — وفّر توكنات السياق وامنع تسريب المفاتيح والأسرار تلقائياً.</strong>
+</p>
 
-**اضغط ونظّف سجلات الطرفية الصاخبة لوكلاء البرمجة — وفّر توكنات السياق وامنع تسريب المفاتيح والأسرار تلقائياً.**
+<p align="center">
+  <a href="https://www.rust-lang.org"><img src="https://img.shields.io/badge/Rust-1.80%2B-orange?style=for-the-badge&logo=rust&logoColor=white" alt="Rust 1.80+" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-yellow?style=for-the-badge" alt="License: MIT" /></a>
+  <a href="https://github.com/byahmadammar/agentscrub/actions"><img src="https://img.shields.io/github/actions/workflow/status/byahmadammar/agentscrub/ci.yml?style=for-the-badge&label=CI" alt="CI Status" /></a>
+  <a href="#mcp-stdio-server"><img src="https://img.shields.io/badge/MCP-stdio%20JSON--RPC%202.0-8b5cf6?style=for-the-badge" alt="MCP Ready" /></a>
+  <a href="#development--verification"><img src="https://img.shields.io/badge/Clippy-0%20warnings-22c55e?style=for-the-badge" alt="Clippy 0 warnings" /></a>
+  <a href="Cargo.toml"><img src="https://img.shields.io/badge/unsafe-forbid-10b981?style=for-the-badge" alt="unsafe forbid" /></a>
+</p>
 
-[![Rust 1.80+](https://img.shields.io/badge/rust-1.80%2B-orange.svg)](https://www.rust-lang.org)
-[![Cross-Platform](https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-blue.svg)](#installation)
-[![MCP Ready](https://img.shields.io/badge/MCP-stdio%20JSON--RPC%202.0-purple.svg)](#mcp-stdio-server)
-[![Clippy](https://img.shields.io/badge/clippy-0%20warnings-brightgreen.svg)](#development--verification)
-[![Unsafe Forbidden](https://img.shields.io/badge/unsafe-forbid-success.svg)](Cargo.toml)
-[![License: MIT](https://img.shields.io/badge/license-MIT-yellow.svg)](LICENSE)
-
-**Language / اللغة:** [English](#english) · [العربية](#العربية)
+<p align="center">
+  <strong>Language / اللغة:</strong> <a href="#english">English</a> · <a href="#العربية">العربية</a>
+</p>
 
 ---
 
