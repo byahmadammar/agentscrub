@@ -1,0 +1,477 @@
+//! Cross-platform command-line interface for `AgentScrub`.
+
+use crate::config::{CustomRule, Preset, RedactStyle, ScrubConfig, ScrubError, TokenEstimatorMode};
+use crate::pipeline::Scrubber;
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use std::fs;
+use std::io::{self, Read, Write};
+use std::path::PathBuf;
+use std::process::{Command, ExitCode, Stdio};
+use std::sync::mpsc;
+
+/// Cross-platform coding-agent log compressor and secret redactor.
+#[derive(Debug, Parser)]
+#[command(
+    name = "agentscrub",
+    version,
+    about = "Compress and redact noisy coding-agent terminal logs (CLI + optional MCP stdio server).",
+    long_about = "AgentScrub cleans noisy coding-agent terminal logs by stripping ANSI codes, collapsing progress bars and spinners, deduplicating repeated lines while preserving error context, redacting API keys/tokens/secrets with regex + Shannon entropy rules, and reporting estimated LLM tokens saved."
+)]
+pub struct Cli {
+    /// Optional subcommand (`exec`, `audit`, or `mcp` when built with the `mcp` feature).
+    #[command(subcommand)]
+    pub command: Option<Commands>,
+
+    /// Input log files to scrub (reads from stdin if omitted or `-`).
+    #[arg(value_name = "FILE")]
+    pub files: Vec<PathBuf>,
+
+    /// Shared scrubbing and reporting options.
+    #[command(flatten)]
+    pub scrub: ScrubArgs,
+}
+
+/// Available `agentscrub` subcommands.
+#[derive(Debug, Subcommand)]
+pub enum Commands {
+    /// Execute a command cross-platform, capture combined stdout/stderr, scrub output, and preserve exit code.
+    Exec(ExecArgs),
+
+    /// Audit log input for leaked secrets without printing raw secret values.
+    Audit(AuditArgs),
+
+    /// Start the optional Model Context Protocol (MCP) JSON-RPC 2.0 stdio server.
+    #[cfg(feature = "mcp")]
+    Mcp(McpArgs),
+}
+
+/// Arguments for `agentscrub exec -- <COMMAND> [ARGS...]`.
+#[derive(Debug, Args)]
+pub struct ExecArgs {
+    /// Command and arguments to run (place after `--`).
+    #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+    pub command: Vec<String>,
+}
+
+/// Arguments for `agentscrub audit`.
+#[derive(Debug, Args)]
+pub struct AuditArgs {
+    /// Input log files to audit (reads from stdin if omitted or `-`).
+    #[arg(value_name = "FILE")]
+    pub files: Vec<PathBuf>,
+
+    /// Exit with status code 2 if one or more secrets are detected.
+    #[arg(long)]
+    pub fail_on_secrets: bool,
+}
+
+/// Arguments for `agentscrub mcp`.
+#[cfg(feature = "mcp")]
+#[derive(Debug, Args)]
+pub struct McpArgs {
+    /// Enable the opt-in `run_and_scrub` MCP tool for executing commands.
+    #[arg(long)]
+    pub allow_exec: bool,
+}
+
+/// CLI preset selector.
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum CliPreset {
+    /// Balanced compression, error context preservation, and full secret redaction.
+    Default,
+    /// Maximum token savings with tighter context windows and stricter deduplication.
+    Aggressive,
+    /// Minimal safe compression (ANSI + progress + exact consecutive dedup) with wider error context.
+    Conservative,
+    /// Only redact secrets without compressing or stripping ANSI codes.
+    RedactOnly,
+}
+
+impl From<CliPreset> for Preset {
+    fn from(value: CliPreset) -> Self {
+        match value {
+            CliPreset::Default => Self::Default,
+            CliPreset::Aggressive => Self::Aggressive,
+            CliPreset::Conservative => Self::Conservative,
+            CliPreset::RedactOnly => Self::RedactOnly,
+        }
+    }
+}
+
+/// CLI redaction placeholder style.
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum CliRedactStyle {
+    /// `[REDACTED:RULE_NAME]`
+    Labeled,
+    /// `[REDACTED:RULE_NAME#1]` (deterministic per-run correlation index)
+    Indexed,
+    /// `[REDACTED]`
+    Minimal,
+}
+
+impl From<CliRedactStyle> for RedactStyle {
+    fn from(value: CliRedactStyle) -> Self {
+        match value {
+            CliRedactStyle::Labeled => Self::Labeled,
+            CliRedactStyle::Indexed => Self::Indexed,
+            CliRedactStyle::Minimal => Self::Minimal,
+        }
+    }
+}
+
+/// CLI token estimator mode.
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum CliTokenEstimator {
+    /// BPE-aware heuristic approximating modern LLM tokenizers.
+    BpeApprox,
+    /// Classic `ceil(chars / 4)` baseline.
+    Chars4,
+}
+
+impl From<CliTokenEstimator> for TokenEstimatorMode {
+    fn from(value: CliTokenEstimator) -> Self {
+        match value {
+            CliTokenEstimator::BpeApprox => Self::BpeApprox,
+            CliTokenEstimator::Chars4 => Self::Chars4,
+        }
+    }
+}
+
+/// Shared scrubbing, redaction, and output-reporting CLI flags.
+#[derive(Debug, Args)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct ScrubArgs {
+    /// Scrubbing preset (`default`, `aggressive`, `conservative`, `redact-only`).
+    #[arg(short, long, value_enum, default_value_t = CliPreset::Default, global = true)]
+    pub preset: CliPreset,
+
+    /// Write scrubbed output to a file instead of stdout.
+    #[arg(short, long, value_name = "PATH", global = true)]
+    pub output: Option<PathBuf>,
+
+    /// Print a human-readable token & redaction report to stderr.
+    #[arg(short, long, global = true)]
+    pub stats: bool,
+
+    /// Print machine-readable JSON stats to stderr (keeps stdout clean for piping).
+    #[arg(long, global = true)]
+    pub stats_json: bool,
+
+    /// Emit a single JSON object `{ "output", "stats", "findings" }` to stdout.
+    #[arg(long, global = true)]
+    pub json: bool,
+
+    /// Append a compact one-line `[AgentScrub: ...]` savings footer to scrubbed output.
+    #[arg(long, global = true)]
+    pub summary_footer: bool,
+
+    /// Disable ANSI escape sequence stripping.
+    #[arg(long, global = true)]
+    pub no_ansi: bool,
+
+    /// Disable progress-bar and spinner collapsing.
+    #[arg(long, global = true)]
+    pub no_progress: bool,
+
+    /// Disable line deduplication.
+    #[arg(long, global = true)]
+    pub no_dedup: bool,
+
+    /// Disable fuzzy/structural duplicate collapsing (keeps exact consecutive dedup).
+    #[arg(long, global = true)]
+    pub no_fuzzy_dedup: bool,
+
+    /// Disable all secret redaction.
+    #[arg(long, global = true)]
+    pub no_redact: bool,
+
+    /// Disable Shannon entropy secret detection (keeps regex rules active).
+    #[arg(long, global = true)]
+    pub no_entropy: bool,
+
+    /// Lines preserved before each detected error/panic/failure line.
+    #[arg(long, value_name = "N", global = true)]
+    pub context_before: Option<usize>,
+
+    /// Lines preserved after each detected error/panic/failure line.
+    #[arg(long, value_name = "N", global = true)]
+    pub context_after: Option<usize>,
+
+    /// Hard maximum output lines (prioritizing protected error context and summaries).
+    #[arg(long, value_name = "N", global = true)]
+    pub max_lines: Option<usize>,
+
+    /// Shannon entropy threshold (bits/char) for high-entropy token detection (2.0..=6.5).
+    #[arg(long, value_name = "BITS", global = true)]
+    pub entropy_threshold: Option<f64>,
+
+    /// Placeholder style for redacted secrets (`labeled`, `indexed`, `minimal`).
+    #[arg(long, value_enum, global = true)]
+    pub redact_style: Option<CliRedactStyle>,
+
+    /// Add a custom redaction regex in `NAME=REGEX` format (repeatable).
+    #[arg(long = "custom-rule", value_name = "NAME=REGEX", global = true)]
+    pub custom_rules: Vec<String>,
+
+    /// Add a regex pattern for values that must never be redacted (repeatable).
+    #[arg(long = "allowlist", value_name = "REGEX", global = true)]
+    pub allowlist: Vec<String>,
+
+    /// Token estimation algorithm (`bpe-approx` or `chars4`).
+    #[arg(long, value_enum, global = true)]
+    pub token_estimator: Option<CliTokenEstimator>,
+}
+
+impl ScrubArgs {
+    /// Builds a validated [`ScrubConfig`] from parsed CLI flags.
+    pub fn to_config(&self) -> Result<ScrubConfig, ScrubError> {
+        let mut cfg = ScrubConfig::from_preset(self.preset.into());
+
+        if self.no_ansi {
+            cfg.strip_ansi = false;
+        }
+        if self.no_progress {
+            cfg.collapse_progress = false;
+        }
+        if self.no_dedup {
+            cfg.deduplicate = false;
+            cfg.fuzzy_dedup = false;
+            cfg.collapse_cycles = false;
+        }
+        if self.no_fuzzy_dedup {
+            cfg.fuzzy_dedup = false;
+        }
+        if self.no_redact {
+            cfg.redact_secrets = false;
+        }
+        if self.no_entropy {
+            cfg.redact_entropy = false;
+        }
+        if let Some(n) = self.context_before {
+            cfg.context_before = n;
+        }
+        if let Some(n) = self.context_after {
+            cfg.context_after = n;
+        }
+        if let Some(n) = self.max_lines {
+            cfg.max_lines = Some(n);
+        }
+        if let Some(t) = self.entropy_threshold {
+            cfg.entropy_threshold = t;
+        }
+        if let Some(style) = self.redact_style {
+            cfg.redact_style = style.into();
+        }
+        if let Some(est) = self.token_estimator {
+            cfg.token_estimator = est.into();
+        }
+        if self.summary_footer {
+            cfg.summary_footer = true;
+        }
+
+        for raw_rule in &self.custom_rules {
+            let Some((name, pattern)) = raw_rule.split_once('=') else {
+                return Err(ScrubError::InvalidConfig(format!(
+                    "custom rule `{raw_rule}` must use `NAME=REGEX` format"
+                )));
+            };
+            cfg.custom_rules.push(CustomRule {
+                name: name.trim().to_string(),
+                pattern: pattern.to_string(),
+            });
+        }
+        cfg.allowlist.clone_from(&self.allowlist);
+
+        cfg.validate()?;
+        Ok(cfg)
+    }
+}
+
+/// Entry point invoked by `main.rs`.
+pub fn run() -> ExitCode {
+    let cli = Cli::parse();
+    match execute(cli) {
+        Ok(code) => code,
+        Err(err) => {
+            let _ = writeln!(io::stderr(), "agentscrub: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn execute(cli: Cli) -> Result<ExitCode, ScrubError> {
+    let config = cli.scrub.to_config()?;
+
+    match cli.command {
+        None => {
+            let input = read_inputs(&cli.files)?;
+            let scrubber = Scrubber::new(config)?;
+            let result = scrubber.scrub(&input);
+            emit_result(&result, &cli.scrub)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Some(Commands::Exec(exec_args)) => {
+            let program = &exec_args.command[0];
+            let args = &exec_args.command[1..];
+            let (child_code, raw_output) = run_command_merged(program, args, None)?;
+            let scrubber = Scrubber::new(config)?;
+            let result = scrubber.scrub(&raw_output);
+            emit_result(&result, &cli.scrub)?;
+            Ok(u8::try_from(child_code).map_or(ExitCode::FAILURE, ExitCode::from))
+        }
+        Some(Commands::Audit(audit_args)) => {
+            let input = read_inputs(&audit_args.files)?;
+            let scrubber = Scrubber::new(config)?;
+            let analysis = scrubber.analyze_secrets(&input);
+
+            let mut out = io::stdout().lock();
+            if cli.scrub.json {
+                serde_json::to_writer_pretty(&mut out, &analysis)?;
+                writeln!(out)?;
+            } else if analysis.total_secrets == 0 {
+                writeln!(out, "AgentScrub Audit: 0 secrets detected.")?;
+            } else {
+                writeln!(
+                    out,
+                    "AgentScrub Audit: {} secret(s) detected:",
+                    analysis.total_secrets
+                )?;
+                for finding in &analysis.findings {
+                    writeln!(
+                        out,
+                        "  line {:>5}: {} -> {}",
+                        finding.line, finding.rule, finding.placeholder
+                    )?;
+                }
+            }
+
+            if audit_args.fail_on_secrets && analysis.total_secrets > 0 {
+                Ok(ExitCode::from(2))
+            } else {
+                Ok(ExitCode::SUCCESS)
+            }
+        }
+        #[cfg(feature = "mcp")]
+        Some(Commands::Mcp(mcp_args)) => {
+            let server = crate::mcp::McpServer::new(crate::mcp::McpServerConfig {
+                base_config: config,
+                allow_exec: mcp_args.allow_exec,
+            });
+            server.serve_stdio()?;
+            Ok(ExitCode::SUCCESS)
+        }
+    }
+}
+
+fn emit_result(result: &crate::pipeline::ScrubResult, args: &ScrubArgs) -> Result<(), ScrubError> {
+    let payload = if args.json {
+        format!("{}\n", serde_json::to_string_pretty(result)?)
+    } else {
+        result.output.clone()
+    };
+
+    if let Some(ref out_path) = args.output {
+        fs::write(out_path, payload.as_bytes())?;
+    } else {
+        let mut stdout = io::stdout().lock();
+        stdout.write_all(payload.as_bytes())?;
+        stdout.flush()?;
+    }
+
+    if args.stats_json {
+        let mut stderr = io::stderr().lock();
+        serde_json::to_writer(&mut stderr, &result.stats)?;
+        writeln!(stderr)?;
+    } else if args.stats {
+        let mut stderr = io::stderr().lock();
+        write!(stderr, "{}", result.stats.format_human())?;
+    }
+
+    Ok(())
+}
+
+fn read_inputs(files: &[PathBuf]) -> Result<String, ScrubError> {
+    if files.is_empty() {
+        return read_stdin_lossy();
+    }
+
+    let mut combined = String::new();
+    for path in files {
+        if path.as_os_str() == "-" {
+            combined.push_str(&read_stdin_lossy()?);
+        } else {
+            let bytes = fs::read(path)?;
+            combined.push_str(&String::from_utf8_lossy(&bytes));
+        }
+        if !combined.is_empty() && !combined.ends_with('\n') && files.len() > 1 {
+            combined.push('\n');
+        }
+    }
+    Ok(combined)
+}
+
+fn read_stdin_lossy() -> Result<String, ScrubError> {
+    let mut buf = Vec::new();
+    io::stdin().lock().read_to_end(&mut buf)?;
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
+pub(crate) fn run_command_merged(
+    program: &str,
+    args: &[String],
+    cwd: Option<&str>,
+) -> io::Result<(i32, String)> {
+    let mut cmd = Command::new(program);
+    cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
+    if let Some(dir) = cwd {
+        cmd.current_dir(dir);
+    }
+    let mut child = cmd.spawn()?;
+
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let mut combined = Vec::new();
+
+    std::thread::scope(|scope| {
+        let (tx, rx) = mpsc::channel::<Vec<u8>>();
+
+        if let Some(mut out) = stdout {
+            let tx_out = tx.clone();
+            scope.spawn(move || {
+                let mut buf = [0u8; 8192];
+                while let Ok(n) = out.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    if tx_out.send(buf[..n].to_vec()).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+
+        if let Some(mut err) = stderr {
+            let tx_err = tx.clone();
+            scope.spawn(move || {
+                let mut buf = [0u8; 8192];
+                while let Ok(n) = err.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    if tx_err.send(buf[..n].to_vec()).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+
+        drop(tx);
+        for chunk in rx {
+            combined.extend_from_slice(&chunk);
+        }
+    });
+
+    let status = child.wait()?;
+    let code = status.code().unwrap_or(1);
+    Ok((code, String::from_utf8_lossy(&combined).into_owned()))
+}
