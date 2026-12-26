@@ -109,7 +109,7 @@ flowchart LR
 #### Build from source (full CLI + MCP server)
 
 ```bash
-git clone https://github.com/your-org/agentscrub.git
+git clone https://github.com/byahmadammar/agentscrub.git
 cd agentscrub
 cargo install --path .
 ```
@@ -362,7 +362,7 @@ Licensed under the [MIT License](LICENSE).
 </div>
 
 ```bash
-git clone https://github.com/your-org/agentscrub.git
+git clone https://github.com/byahmadammar/agentscrub.git
 cd agentscrub
 cargo install --path .
 ```
