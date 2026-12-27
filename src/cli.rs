@@ -3,10 +3,11 @@
 use crate::config::{CustomRule, Preset, RedactStyle, ScrubConfig, ScrubError, TokenEstimatorMode};
 use crate::pipeline::Scrubber;
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use std::fs;
+use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 
 /// Cross-platform coding-agent log compressor and secret redactor.
@@ -324,25 +325,33 @@ fn execute(cli: Cli) -> Result<ExitCode, ScrubError> {
             let scrubber = Scrubber::new(config)?;
             let analysis = scrubber.analyze_secrets(&input);
 
-            let mut out = io::stdout().lock();
+            let mut payload = Vec::new();
             if cli.scrub.json {
-                serde_json::to_writer_pretty(&mut out, &analysis)?;
-                writeln!(out)?;
+                serde_json::to_writer_pretty(&mut payload, &analysis)?;
+                writeln!(payload)?;
             } else if analysis.total_secrets == 0 {
-                writeln!(out, "AgentScrub Audit: 0 secrets detected.")?;
+                writeln!(payload, "AgentScrub Audit: 0 secrets detected.")?;
             } else {
                 writeln!(
-                    out,
+                    payload,
                     "AgentScrub Audit: {} secret(s) detected:",
                     analysis.total_secrets
                 )?;
                 for finding in &analysis.findings {
                     writeln!(
-                        out,
+                        payload,
                         "  line {:>5}: {} -> {}",
                         finding.line, finding.rule, finding.placeholder
                     )?;
                 }
+            }
+
+            if let Some(ref out_path) = cli.scrub.output {
+                write_file_atomic(out_path, &payload)?;
+            } else {
+                let mut out = io::stdout().lock();
+                out.write_all(&payload)?;
+                out.flush()?;
             }
 
             if audit_args.fail_on_secrets && analysis.total_secrets > 0 {
@@ -371,7 +380,7 @@ fn emit_result(result: &crate::pipeline::ScrubResult, args: &ScrubArgs) -> Resul
     };
 
     if let Some(ref out_path) = args.output {
-        fs::write(out_path, payload.as_bytes())?;
+        write_file_atomic(out_path, payload.as_bytes())?;
     } else {
         let mut stdout = io::stdout().lock();
         stdout.write_all(payload.as_bytes())?;
@@ -385,6 +394,57 @@ fn emit_result(result: &crate::pipeline::ScrubResult, args: &ScrubArgs) -> Resul
     } else if args.stats {
         let mut stderr = io::stderr().lock();
         write!(stderr, "{}", result.stats.format_human())?;
+    }
+
+    Ok(())
+}
+
+static TMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Atomically writes `bytes` to `path` via a unique sibling temp file, `sync_all`, and `rename`.
+///
+/// Pre-existing files at `path` (including in-place input/output or symlink targets) are preserved
+/// intact if writing or syncing fails, and temporary staging files are removed on error.
+fn write_file_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("output");
+    let pid = std::process::id();
+
+    let (tmp_path, mut tmp_file) = loop {
+        let seq = TMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".{file_name}.agentscrub-tmp-{pid}-{seq}"));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => break (candidate, file),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+    };
+
+    let write_res = (|| -> io::Result<()> {
+        tmp_file.write_all(bytes)?;
+        tmp_file.sync_all()?;
+        Ok(())
+    })();
+    drop(tmp_file);
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
     }
 
     Ok(())
@@ -416,6 +476,22 @@ fn read_stdin_lossy() -> Result<String, ScrubError> {
     Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
+fn read_stream_chunks<R: Read>(mut reader: R, tx: &mpsc::Sender<Vec<u8>>) -> io::Result<()> {
+    let mut buf = [0u8; 8192];
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => return Ok(()),
+            Ok(n) => {
+                if tx.send(buf[..n].to_vec()).is_err() {
+                    return Ok(());
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 pub(crate) fn run_command_merged(
     program: &str,
     args: &[String],
@@ -432,46 +508,116 @@ pub(crate) fn run_command_merged(
     let stderr = child.stderr.take();
     let mut combined = Vec::new();
 
-    std::thread::scope(|scope| {
+    let read_result: io::Result<()> = std::thread::scope(|scope| {
         let (tx, rx) = mpsc::channel::<Vec<u8>>();
 
-        if let Some(mut out) = stdout {
+        let out_handle = stdout.map(|out| {
             let tx_out = tx.clone();
-            scope.spawn(move || {
-                let mut buf = [0u8; 8192];
-                while let Ok(n) = out.read(&mut buf) {
-                    if n == 0 {
-                        break;
-                    }
-                    if tx_out.send(buf[..n].to_vec()).is_err() {
-                        break;
-                    }
-                }
-            });
-        }
+            scope.spawn(move || read_stream_chunks(out, &tx_out))
+        });
 
-        if let Some(mut err) = stderr {
+        let err_handle = stderr.map(|err| {
             let tx_err = tx.clone();
-            scope.spawn(move || {
-                let mut buf = [0u8; 8192];
-                while let Ok(n) = err.read(&mut buf) {
-                    if n == 0 {
-                        break;
-                    }
-                    if tx_err.send(buf[..n].to_vec()).is_err() {
-                        break;
-                    }
-                }
-            });
-        }
+            scope.spawn(move || read_stream_chunks(err, &tx_err))
+        });
 
         drop(tx);
         for chunk in rx {
             combined.extend_from_slice(&chunk);
         }
+
+        if let Some(handle) = out_handle {
+            handle.join().map_err(|_| {
+                io::Error::other("stdout reader thread panicked while capturing command output")
+            })??;
+        }
+        if let Some(handle) = err_handle {
+            handle.join().map_err(|_| {
+                io::Error::other("stderr reader thread panicked while capturing command output")
+            })??;
+        }
+        Ok(())
     });
 
     let status = child.wait()?;
+    read_result?;
     let code = status.code().unwrap_or(1);
     Ok((code, String::from_utf8_lossy(&combined).into_owned()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::VecDeque;
+
+    struct ScriptedReader {
+        steps: VecDeque<io::Result<Vec<u8>>>,
+    }
+
+    impl Read for ScriptedReader {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            match self.steps.pop_front() {
+                None => Ok(0),
+                Some(Ok(bytes)) => {
+                    let n = bytes.len().min(buf.len());
+                    buf[..n].copy_from_slice(&bytes[..n]);
+                    Ok(n)
+                }
+                Some(Err(err)) => Err(err),
+            }
+        }
+    }
+
+    #[test]
+    fn read_stream_chunks_retries_eintr_and_preserves_all_bytes() {
+        let reader = ScriptedReader {
+            steps: VecDeque::from([
+                Ok(b"hello ".to_vec()),
+                Err(io::Error::new(io::ErrorKind::Interrupted, "EINTR")),
+                Ok(b"world".to_vec()),
+            ]),
+        };
+        let (tx, rx) = mpsc::channel();
+        read_stream_chunks(reader, &tx).expect("EINTR should be retried");
+        drop(tx);
+        let collected: Vec<u8> = rx.into_iter().flatten().collect();
+        assert_eq!(collected, b"hello world");
+    }
+
+    #[test]
+    fn read_stream_chunks_propagates_non_eintr_errors() {
+        let reader = ScriptedReader {
+            steps: VecDeque::from([
+                Ok(b"partial".to_vec()),
+                Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "pipe read failed",
+                )),
+            ]),
+        };
+        let (tx, _rx) = mpsc::channel();
+        let err = read_stream_chunks(reader, &tx).expect_err("non-EINTR read error must propagate");
+        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+    }
+
+    #[test]
+    fn write_file_atomic_preserves_existing_directory_and_cleans_up_temp() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let target_dir = dir.path().join("cannot_replace_dir");
+        fs::create_dir(&target_dir).expect("create dir");
+        let err = write_file_atomic(&target_dir, b"payload").expect_err("cannot overwrite dir");
+        assert!(matches!(
+            err.kind(),
+            io::ErrorKind::IsADirectory
+                | io::ErrorKind::PermissionDenied
+                | io::ErrorKind::AlreadyExists
+                | io::ErrorKind::Other
+        ));
+        let leftover: Vec<_> = fs::read_dir(dir.path())
+            .expect("read_dir")
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().contains("agentscrub-tmp"))
+            .collect();
+        assert!(leftover.is_empty(), "temp file leaked: {leftover:?}");
+    }
 }

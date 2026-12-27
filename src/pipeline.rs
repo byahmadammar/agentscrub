@@ -234,4 +234,35 @@ mod tests {
         let res = scrubber.scrub("hello\nworld\n");
         assert!(res.output.contains("[AgentScrub:"));
     }
+
+    #[test]
+    fn redact_only_redacts_adjacent_ansi_secrets_and_max_lines_truncated_pem() {
+        let raw_ansi = "\x1b[31mghp_1234567890abcdefghijklmnopqrstuvwxyz\x1b[0m\n";
+        let scrubber =
+            Scrubber::new(ScrubConfig::from_preset(Preset::RedactOnly)).expect("scrubber");
+        let res = scrubber.scrub(raw_ansi);
+        assert!(res
+            .output
+            .contains("\x1b[31m[REDACTED:GITHUB_TOKEN]\x1b[0m"));
+        assert!(!res.output.contains("ghp_123456"));
+
+        let analysis = scrubber.analyze_secrets(raw_ansi);
+        assert_eq!(analysis.total_secrets, 1);
+
+        let pem_truncated_cfg = ScrubConfig {
+            max_lines: Some(3),
+            ..ScrubConfig::default()
+        };
+        let pem_scrubber = Scrubber::new(pem_truncated_cfg).expect("pem scrubber");
+        let pem_log = "\
+-----BEGIN RSA PRIVATE KEY-----
+MIIEowIBAAKCAQEA7p0/example/key/material+1234567890==
+ABCDEF1234567890/abcdef/1234567890+xyz==
+ZXhhbXBsZVNlY3JldEtleUJ5dGVzMTIzNDU2Nzg5MC+/==
+-----END RSA PRIVATE KEY-----
+";
+        let pem_res = pem_scrubber.scrub(pem_log);
+        assert!(pem_res.output.contains("[REDACTED:PRIVATE_KEY]"));
+        assert!(!pem_res.output.contains("MIIEowIBAAKCAQEA"));
+    }
 }
