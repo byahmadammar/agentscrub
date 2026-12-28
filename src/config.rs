@@ -159,7 +159,7 @@ impl ScrubConfig {
                 summary_footer: false,
             },
             Preset::Aggressive => Self {
-                fuzzy_min_run: 2,
+                fuzzy_min_run: 3,
                 max_non_error_occurrences: 2,
                 context_before: 3,
                 context_after: 6,
@@ -189,9 +189,9 @@ impl ScrubConfig {
 
     /// Validates configuration bounds before compiling the pipeline.
     pub fn validate(&self) -> Result<(), ScrubError> {
-        if !(2.0..=6.5).contains(&self.entropy_threshold) {
+        if !(2.0..=6.0).contains(&self.entropy_threshold) {
             return Err(ScrubError::InvalidConfig(format!(
-                "entropy_threshold must be between 2.0 and 6.5 (got {})",
+                "entropy_threshold must be between 2.0 and 6.0 (got {})",
                 self.entropy_threshold
             )));
         }
@@ -225,9 +225,9 @@ mod tests {
     #[test]
     fn default_config_is_valid() {
         assert!(ScrubConfig::default().validate().is_ok());
-        assert!(ScrubConfig::from_preset(Preset::Aggressive)
-            .validate()
-            .is_ok());
+        let aggressive = ScrubConfig::from_preset(Preset::Aggressive);
+        assert!(aggressive.validate().is_ok());
+        assert_eq!(aggressive.fuzzy_min_run, 3);
         assert!(ScrubConfig::from_preset(Preset::Conservative)
             .validate()
             .is_ok());
@@ -238,11 +238,22 @@ mod tests {
 
     #[test]
     fn invalid_bounds_rejected() {
-        let cfg = ScrubConfig {
-            entropy_threshold: 9.0,
+        for bad_entropy in [1.9, 6.01, 6.5, 9.0, f64::NAN, f64::INFINITY] {
+            let cfg = ScrubConfig {
+                entropy_threshold: bad_entropy,
+                ..ScrubConfig::default()
+            };
+            assert!(
+                cfg.validate().is_err(),
+                "expected entropy_threshold={bad_entropy} to be rejected"
+            );
+        }
+
+        let max_valid = ScrubConfig {
+            entropy_threshold: 6.0,
             ..ScrubConfig::default()
         };
-        assert!(cfg.validate().is_err());
+        assert!(max_valid.validate().is_ok());
 
         let cfg = ScrubConfig {
             min_entropy_length: 4,

@@ -5,6 +5,10 @@ edition = "2021"
 rust-version = "1.80"
 description = "Cross-platform CLI and optional MCP stdio server that compresses and redacts noisy coding-agent terminal logs."
 license = "MIT"
+readme = "README.md"
+homepage = "https://byahmadammar.github.io/"
+repository = "https://github.com/byahmadammar/agentscrub"
+documentation = "https://docs.rs/agentscrub"
 keywords = ["cli", "logs", "mcp", "redaction", "llm"]
 categories = ["command-line-utilities", "development-tools", "text-processing"]
 

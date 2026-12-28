@@ -189,7 +189,7 @@ cat deploy.log | agentscrub \
 | `--context-before <N>` | `5` | Lines protected before each detected error/panic/failure |
 | `--context-after <N>` | `10` | Lines protected after each detected error/panic/failure |
 | `--redact-style <STYLE>` | `labeled` | `labeled`, `indexed`, or `minimal` |
-| `--entropy-threshold <F>` | `4.5` | Shannon entropy threshold (bits/char, `2.0..=6.5`) |
+| `--entropy-threshold <F>` | `4.5` | Shannon entropy threshold (bits/char, `2.0..=6.0`) |
 | `--custom-rule <NAME=RE>` | none | Add custom redaction regex (repeatable) |
 | `--allowlist <REGEX>` | none | Exempt matching tokens from redaction (repeatable) |
 | `--token-estimator <MODE>` | `bpe-approx` | `bpe-approx` or `chars4` |
@@ -214,6 +214,8 @@ AgentScrub ships an optional **Model Context Protocol (MCP)** JSON-RPC 2.0 stdio
 }
 ```
 
+By default, `scrub_file` and `run_and_scrub` `cwd` are sandboxed to the server's current working directory (rejecting paths and symlink escapes outside the workspace). Pass repeatable `--allow-root <DIR>` flags to grant access to specific workspace directories (or `--allow-any-root` to disable root sandboxing).
+
 To opt in to the `run_and_scrub` command-execution tool (disabled by default for least-privilege safety):
 
 ```json
@@ -221,7 +223,7 @@ To opt in to the `run_and_scrub` command-execution tool (disabled by default for
   "mcpServers": {
     "agentscrub": {
       "command": "agentscrub",
-      "args": ["mcp", "--allow-exec", "--preset", "default"]
+      "args": ["mcp", "--allow-exec", "--allow-root", "/path/to/workspace", "--preset", "default"]
     }
   }
 }
@@ -232,9 +234,9 @@ To opt in to the `run_and_scrub` command-execution tool (disabled by default for
 | Tool | Enabled By | Description |
 | --- | --- | --- |
 | `scrub_log` | Default | Compresses and redacts raw terminal log text; returns cleaned text + `structuredContent` stats & findings. |
-| `scrub_file` | Default | Reads and scrubs a local log file with optional `tail_bytes` (defaults to 8 MiB) for huge CI logs. |
+| `scrub_file` | Default | Reads and scrubs a local log file within allowed `--allow-root` directories with optional `tail_bytes` (defaults to 8 MiB, max 16 MiB) for huge CI logs. |
 | `analyze_secrets` | Default | Audits log text for secrets, returning rule counts and 1-based line numbers without ever echoing raw secret values. |
-| `run_and_scrub` | `--allow-exec` | Executes a program + explicit `args` array (no shell expansion), returning `exit_code`, scrubbed output, and stats. |
+| `run_and_scrub` | `--allow-exec` | Executes a program + explicit `args` array (no shell expansion, isolated null stdin, configurable `timeout_ms` and `max_output_bytes`), returning `exit_code`, scrubbed output, and stats. |
 
 ---
 

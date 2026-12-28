@@ -65,7 +65,7 @@ struct BuiltinRule {
 
 static BUILTIN_RULES: LazyLock<Vec<BuiltinRule>> = LazyLock::new(|| {
     let defs: &[(&str, &str, Option<usize>, bool)] = &[
-        // 1. Multi-line PEM private keys (complete, head-truncated, or tail-truncated)
+        // 1. Multi-line PEM & PuTTY private keys (complete, head-truncated, or tail-truncated)
         (
             "PRIVATE_KEY",
             r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----(?:[\s\S]*?-----END (?:[A-Z0-9]+ )*PRIVATE KEY-----|(?:\r?\n(?:[A-Za-z0-9+/=]{16,}|Proc-Type:[^\r\n]*|DEK-Info:[^\r\n]*|[ \t]*))+)",
@@ -78,10 +78,34 @@ static BUILTIN_RULES: LazyLock<Vec<BuiltinRule>> = LazyLock::new(|| {
             None,
             false,
         ),
-        // 2. AI / LLM provider API keys (Anthropic before OpenAI due to `sk-` prefix)
+        (
+            "PUTTY_PRIVATE_KEY",
+            r"PuTTY-User-Key-File-\d+:\s*[^\r\n]+(?:\r?\n(?:(?:Encryption|Comment|Public-Lines|Private-Lines|Key-Derivation|Argon2-[A-Za-z]+):[^\r\n]*|[A-Za-z0-9+/=]{1,80}))*\r?\n(?:Private-MAC|Private-Hash):\s*[0-9a-fA-F]+",
+            None,
+            false,
+        ),
+        (
+            "PUTTY_PRIVATE_KEY",
+            r"PuTTY-User-Key-File-\d+:\s*[^\r\n]+(?:\r?\n(?:(?:Encryption|Comment|Public-Lines|Key-Derivation|Argon2-[A-Za-z]+):[^\r\n]*|[A-Za-z0-9+/=]{1,80}))*\r?\nPrivate-Lines:\s*\d+(?:\r?\n(?:[A-Za-z0-9+/=]{16,80}|[A-Za-z0-9+/]{2,79}={1,2}))+",
+            None,
+            false,
+        ),
+        (
+            "PUTTY_PRIVATE_KEY",
+            r"PuTTY-User-Key-File-\d+:\s*[^\r\n]+(?:\r?\n(?:(?:Encryption|Comment|Public-Lines|Private-Lines|Key-Derivation|Argon2-[A-Za-z]+|Private-MAC|Private-Hash):[^\r\n]*|[A-Za-z0-9+/=]{16,80}))+",
+            None,
+            false,
+        ),
+        // 2. AI / LLM provider API keys (Anthropic & OpenRouter before OpenAI due to `sk-` prefix)
         (
             "ANTHROPIC_KEY",
             r"\bsk-ant-(?:api\d{2}-|admin\d{2}-)?[A-Za-z0-9_\-]{20,}\b",
+            None,
+            false,
+        ),
+        (
+            "OPENROUTER_KEY",
+            r"\bsk-or-v1-[0-9a-fA-F]{64}\b",
             None,
             false,
         ),
@@ -96,7 +120,7 @@ static BUILTIN_RULES: LazyLock<Vec<BuiltinRule>> = LazyLock::new(|| {
         ("REPLICATE_TOKEN", r"\br8_[A-Za-z0-9]{24,}\b", None, false),
         ("XAI_KEY", r"\bxai-[A-Za-z0-9]{24,}\b", None, false),
         ("PERPLEXITY_KEY", r"\bpplx-[A-Za-z0-9]{24,}\b", None, false),
-        // 3. Cloud providers (AWS, Google Cloud / Firebase, Azure, DigitalOcean)
+        // 3. Cloud & infrastructure providers (AWS, GCP, Azure, DO, Cloudflare, Supabase, Vault, Databricks, Grafana)
         (
             "AWS_ACCESS_KEY",
             r"\b(?:A3T[A-Z0-9]|AKIA|AGPA|AIDA|AROA|AIPA|ANPA|ANVA|ASIA)[A-Z0-9]{16}\b",
@@ -105,13 +129,13 @@ static BUILTIN_RULES: LazyLock<Vec<BuiltinRule>> = LazyLock::new(|| {
         ),
         (
             "AWS_SECRET_KEY",
-            r#"(?i)\b(?:aws_secret_access_key|aws_secret_key|secret_access_key)\s*[:=]\s*['"]?([A-Za-z0-9/+=]{40})['"]?"#,
+            r#"(?i)['"]?\b(?:aws[_-]?secret[_-]?access[_-]?key|aws[_-]?secret[_-]?key|secret[_-]?access[_-]?key)\b['"]?\s*[:=]\s*['"]?([A-Za-z0-9/+=]{40})(?:['"]|[^A-Za-z0-9/+=]|$)"#,
             Some(1),
             true,
         ),
         (
             "AWS_SESSION_TOKEN",
-            r#"(?i)\baws_session_token\s*[:=]\s*['"]?([A-Za-z0-9/+=]{60,})['"]?"#,
+            r#"(?i)['"]?\b(?:aws[_-]?session[_-]?token|x-amz-security-token)\b['"]?\s*[:=]\s*['"]?([A-Za-z0-9/+=]{60,})['"]?"#,
             Some(1),
             true,
         ),
@@ -134,7 +158,37 @@ static BUILTIN_RULES: LazyLock<Vec<BuiltinRule>> = LazyLock::new(|| {
             None,
             false,
         ),
-        // 4. VCS & package registries (GitHub, GitLab, npm, PyPI, Crates.io)
+        (
+            "CLOUDFLARE_KEY",
+            r"\bv1\.0-[0-9a-fA-F]{24}-[0-9a-fA-F]{32,}\b",
+            None,
+            false,
+        ),
+        (
+            "SUPABASE_TOKEN",
+            r"\bsbp_(?:v\d+_)?[A-Za-z0-9]{24,}\b",
+            None,
+            false,
+        ),
+        (
+            "VAULT_TOKEN",
+            r"\bhv[sb]\.[A-Za-z0-9_-]{24,}(?:\.[A-Za-z0-9_-]+)?\b",
+            None,
+            false,
+        ),
+        (
+            "DATABRICKS_TOKEN",
+            r"\bdapi[0-9a-fA-F]{32}(?:-\d+)?\b",
+            None,
+            false,
+        ),
+        (
+            "GRAFANA_TOKEN",
+            r"\bglsa_[A-Za-z0-9]{20,}(?:_[0-9a-fA-F]{6,16})?\b",
+            None,
+            false,
+        ),
+        // 4. VCS & package registries (GitHub, GitLab, npm, PyPI, Crates.io, Docker Hub)
         (
             "GITHUB_TOKEN",
             r"\b(?:gh[pousr]_[A-Za-z0-9_]{36,}|github_pat_[A-Za-z0-9_]{22,})\b",
@@ -155,7 +209,13 @@ static BUILTIN_RULES: LazyLock<Vec<BuiltinRule>> = LazyLock::new(|| {
             false,
         ),
         ("CRATES_IO_TOKEN", r"\bcio[A-Za-z0-9]{32}\b", None, false),
-        // 5. Payments, messaging & SaaS (Stripe, Slack, Discord, SendGrid, Mailgun, Supabase)
+        (
+            "DOCKERHUB_TOKEN",
+            r"\bdckr_pat_[A-Za-z0-9_-]{20,}\b",
+            None,
+            false,
+        ),
+        // 5. Payments, messaging & SaaS (Stripe, Slack, Discord, Telegram, Twilio, Shopify, Notion, Linear, Postman, SendGrid, Mailgun)
         (
             "STRIPE_KEY",
             r"\b(?:sk|rk)_(?:live|test)_[0-9A-Za-z]{24,}\b",
@@ -187,34 +247,84 @@ static BUILTIN_RULES: LazyLock<Vec<BuiltinRule>> = LazyLock::new(|| {
             false,
         ),
         (
+            "DISCORD_BOT_TOKEN",
+            r"\b[MN][A-Za-z0-9_-]{23,28}\.[A-Za-z0-9_-]{6}\.[A-Za-z0-9_-]{27,40}\b",
+            None,
+            false,
+        ),
+        (
+            "TELEGRAM_BOT_TOKEN",
+            r"\b\d{8,12}:AA[A-Za-z0-9_-]{31,}\b",
+            None,
+            false,
+        ),
+        ("TWILIO_API_KEY", r"\bSK[0-9a-fA-F]{32}\b", None, false),
+        (
+            "SHOPIFY_TOKEN",
+            r"\bshp(?:at|ca|pa|ss)_[0-9a-fA-F]{32,}\b",
+            None,
+            false,
+        ),
+        (
+            "NOTION_TOKEN",
+            r"\b(?:ntn_[A-Za-z0-9]{36,}|secret_[A-Za-z0-9]{40,48})\b",
+            None,
+            false,
+        ),
+        (
+            "LINEAR_API_KEY",
+            r"\blin_api_[A-Za-z0-9]{32,}\b",
+            None,
+            false,
+        ),
+        (
+            "POSTMAN_API_KEY",
+            r"\bPMAK-[0-9a-fA-F]{24}-[0-9a-fA-F]{24,}\b",
+            None,
+            false,
+        ),
+        (
             "SENDGRID_KEY",
             r"\bSG\.[A-Za-z0-9\-_]{22}\.[A-Za-z0-9\-_]{43}\b",
             None,
             false,
         ),
         ("MAILGUN_KEY", r"\bkey-[0-9a-zA-Z]{32}\b", None, false),
-        // 6. JWT tokens (three Base64URL segments starting with eyJ)
+        // 6. JWT tokens (including compact short-payload JWTs) & bcrypt hashes
         (
             "JWT_TOKEN",
-            r"\beyJ[A-Za-z0-9_\-]{10,}\.eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\b",
+            r"\beyJ[A-Za-z0-9_\-]{4,}\.eyJ[A-Za-z0-9_\-]{4,}\.[A-Za-z0-9_\-]{16,}\b",
+            None,
+            false,
+        ),
+        (
+            "BCRYPT_HASH",
+            r"\$2[abxy]\$\d{2}\$[./A-Za-z0-9]{53}",
             None,
             false,
         ),
         // 7. Database & URL embedded passwords (preserves protocol, optional user, and host)
         (
             "URL_CREDENTIALS",
-            r"(?i)\b(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|amqp|amqps|https?|ftp|sftp)://[^:\s/@]*:([^\s/]{4,})@",
+            r"(?i)\b(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|amqp|amqps|https?|ftp|sftp)://[^:\s/@]*:([^\s/]{3,})@",
             Some(1),
             true,
         ),
-        // 8. HTTP Authorization headers (plain headers or JSON-formatted; preserves name and scheme)
+        // 8. CLI basic-auth credentials (`curl -u user:pass` / `curl --user user:pass`, never crossing shell `;`, `|`, `&`)
+        (
+            "CURL_CREDENTIALS",
+            r#"(?i)\bcurl\b[^\r\n;|&]*?\s(?:-u|--user)(?:=|\s+)['"]?[^:\s'";|&]+:([^\s'";|&]{3,})['"]?"#,
+            Some(1),
+            true,
+        ),
+        // 9. HTTP Authorization headers
         (
             "AUTH_HEADER",
             r#"(?i)["']?\bAuthorization["']?\s*:\s*["']?(?:Bearer|Basic|Token|ApiKey|Digest)\s+([^\s"',;}\]]{8,})"#,
             Some(1),
             true,
         ),
-        // 9. Sensitive URL query parameters
+        // 10. Sensitive URL query parameters
         (
             "QUERY_SECRET",
             r"(?i)[?&](?:api_?key|access_?token|auth_?token|token|secret|password|passwd|sig|signature|x-amz-signature|x-amz-security-token|client_secret)=([^&\s#]{8,})",
@@ -236,17 +346,44 @@ static BUILTIN_RULES: LazyLock<Vec<BuiltinRule>> = LazyLock::new(|| {
         .collect()
 });
 
-/// Catch-all secret key-value assignment rule (runs after specific signatures and user custom rules).
-static GENERIC_SECRET_RULE: LazyLock<BuiltinRule> = LazyLock::new(|| {
-    BuiltinRule {
-    name: "GENERIC_SECRET",
-    regex: Regex::new(
-        r#"(?i)(?:["']?(?:[A-Z0-9_-]*?(?:API[_-]?KEY|SECRET(?:[_-]?KEY)?|ACCESS[_-]?TOKEN|REFRESH[_-]?TOKEN|AUTH[_-]?TOKEN|PRIVATE[_-]?KEY|CLIENT[_-]?SECRET|PASSWORD|PASSWD|WEBHOOK[_-]?SECRET|SIGNING[_-]?KEY|ENCRYPTION[_-]?KEY|BEARER[_-]?TOKEN|DB[_-]?PASS(?:WORD)?|TOKEN))["']?\s*(?:=|:)\s*['"]?|--(?:token|api-key|secret|password|auth-token)(?:=|\s+)['"]?)([^\s'",;}\]]{8,})"#,
-    )
-    .expect("valid generic secret regex"),
-    secret_group: Some(1),
-    skip_placeholders: true,
-}
+static COOKIE_HEADER_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?im)(?:^|[{\s,"'>])["']?(Set-Cookie|Cookie)["']?\s*:\s*["']?([^\r\n"'}]+)"#)
+        .expect("valid cookie header regex")
+});
+
+/// Catch-all secret key-value assignment rules (run after specific signatures and user custom rules).
+static GENERIC_SECRET_RULES: LazyLock<Vec<BuiltinRule>> = LazyLock::new(|| {
+    vec![
+        // Double-quoted password/passphrase values (strictly `"..."` so embedded `'` never truncates)
+        BuiltinRule {
+            name: "GENERIC_SECRET",
+            regex: Regex::new(
+                r#"(?i)["']?\b[A-Z0-9_-]*?(?:PASSWORD|PASSWD|PASSPHRASE|DB[_-]?PASS(?:WORD)?)\b["']?\s*(?:=|:)\s*"([^"\r\n]{6,128})""#,
+            )
+            .expect("valid double-quoted password regex"),
+            secret_group: Some(1),
+            skip_placeholders: true,
+        },
+        // Single-quoted password/passphrase values (strictly `'...'` so embedded `"` never truncates)
+        BuiltinRule {
+            name: "GENERIC_SECRET",
+            regex: Regex::new(
+                r#"(?i)["']?\b[A-Z0-9_-]*?(?:PASSWORD|PASSWD|PASSPHRASE|DB[_-]?PASS(?:WORD)?)\b["']?\s*(?:=|:)\s*'([^'\r\n]{6,128})'"#,
+            )
+            .expect("valid single-quoted password regex"),
+            secret_group: Some(1),
+            skip_placeholders: true,
+        },
+        BuiltinRule {
+            name: "GENERIC_SECRET",
+            regex: Regex::new(
+                r#"(?i)(?:["']?(?:[A-Z0-9_-]*?(?:API[_-]?KEY|SECRET(?:[_-]?KEY)?|ACCESS[_-]?TOKEN|REFRESH[_-]?TOKEN|AUTH[_-]?TOKEN|PRIVATE[_-]?KEY|CLIENT[_-]?SECRET|PASSWORD|PASSWD|WEBHOOK[_-]?SECRET|SIGNING[_-]?KEY|ENCRYPTION[_-]?KEY|BEARER[_-]?TOKEN|DB[_-]?PASS(?:WORD)?|TOKEN))["']?\s*(?:=|:)\s*['"]?|--(?:token|api-key|secret|password|auth-token)(?:=|\s+)['"]?)([^\s'",;}\]]{8,})"#,
+            )
+            .expect("valid generic secret regex"),
+            secret_group: Some(1),
+            skip_placeholders: true,
+        },
+    ]
 });
 
 static UUID_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -351,7 +488,7 @@ impl Redactor {
             }
         }
 
-        // 1. Built-in regex rules (highest specificity first).
+        // 1. Built-in regex rules (highest specificity first) + structured Cookie/Set-Cookie headers.
         for rule in BUILTIN_RULES.iter() {
             for caps in rule.regex.captures_iter(scan_input) {
                 let target = match rule.secret_group {
@@ -365,7 +502,8 @@ impl Redactor {
                 if secret.is_empty()
                     || occupied.overlaps(m.start(), m.end())
                     || self.is_allowlisted(secret)
-                    || (rule.skip_placeholders && is_obvious_placeholder(secret))
+                    || (rule.skip_placeholders
+                        && is_span_placeholder(scan_input, m.start(), m.end()))
                 {
                     continue;
                 }
@@ -378,6 +516,7 @@ impl Redactor {
                 });
             }
         }
+        self.collect_cookie_spans(scan_input, &mut occupied, &mut spans);
 
         // 2. User-provided custom regex rules (higher specificity than generic assignment fallback).
         for rule in &self.custom_rules {
@@ -404,8 +543,7 @@ impl Redactor {
         }
 
         // 3. Generic secret assignment fallback (ENV, JSON, YAML, CLI flags).
-        {
-            let rule = &*GENERIC_SECRET_RULE;
+        for rule in GENERIC_SECRET_RULES.iter() {
             for caps in rule.regex.captures_iter(scan_input) {
                 let target = match rule.secret_group {
                     Some(g) => caps.get(g),
@@ -418,7 +556,8 @@ impl Redactor {
                 if secret.is_empty()
                     || occupied.overlaps(m.start(), m.end())
                     || self.is_allowlisted(secret)
-                    || (rule.skip_placeholders && is_obvious_placeholder(secret))
+                    || (rule.skip_placeholders
+                        && is_span_placeholder(scan_input, m.start(), m.end()))
                 {
                     continue;
                 }
@@ -513,6 +652,80 @@ impl Redactor {
         self.allowlist.iter().any(|re| re.is_match(candidate))
     }
 
+    fn collect_cookie_spans(
+        &self,
+        scan_input: &str,
+        occupied: &mut OccupiedSpans,
+        spans: &mut Vec<SpanReplacement>,
+    ) {
+        for caps in COOKIE_HEADER_RE.captures_iter(scan_input) {
+            let (Some(header_kind), Some(body_match)) = (caps.get(1), caps.get(2)) else {
+                continue;
+            };
+            let is_set_cookie = header_kind.as_str().eq_ignore_ascii_case("set-cookie");
+            let body = body_match.as_str();
+            let body_base = body_match.start();
+
+            let mut rel_offset = 0usize;
+            for (pair_idx, raw_seg) in body.split(';').enumerate() {
+                let seg_start = body_base + rel_offset;
+                rel_offset += raw_seg.len() + 1;
+
+                // In `Set-Cookie:`, only the first `;`-delimited segment is `name=value`;
+                // subsequent segments (`Path=/`, `Domain=...`, `Expires=...`, `HttpOnly`) are attributes.
+                if is_set_cookie && pair_idx > 0 {
+                    break;
+                }
+
+                let trimmed_lead = raw_seg.trim_start();
+                let lead_ws = raw_seg.len() - trimmed_lead.len();
+                let Some(eq_idx) = trimmed_lead.find('=') else {
+                    continue;
+                };
+
+                let cookie_name = trimmed_lead[..eq_idx].trim();
+                if cookie_name.is_empty() || is_non_sensitive_cookie_name(cookie_name) {
+                    continue;
+                }
+
+                let after_eq = &trimmed_lead[eq_idx + 1..];
+                let val_trimmed_lead = after_eq.trim_start();
+                let val_lead_ws = after_eq.len() - val_trimmed_lead.len();
+                let val_clean = val_trimmed_lead.trim_end_matches(|c: char| {
+                    c.is_ascii_whitespace() || matches!(c, '"' | '\'' | ',' | '&' | '#')
+                });
+
+                if val_clean.len() < 8 {
+                    continue;
+                }
+
+                let val_start = seg_start + lead_ws + eq_idx + 1 + val_lead_ws;
+                let val_end = val_start + val_clean.len();
+
+                if occupied.overlaps(val_start, val_end)
+                    || self.is_allowlisted(val_clean)
+                    || is_span_placeholder(scan_input, val_start, val_end)
+                {
+                    continue;
+                }
+
+                let should_redact = is_sensitive_cookie_name(cookie_name)
+                    || (is_set_cookie && val_clean.len() >= 12)
+                    || (val_clean.len() >= 16 && shannon_entropy(val_clean) >= 3.8);
+
+                if should_redact {
+                    occupied.insert(val_start, val_end);
+                    spans.push(SpanReplacement {
+                        start: val_start,
+                        end: val_end,
+                        rule: "COOKIE_SECRET".to_string(),
+                        raw_secret: val_clean.to_string(),
+                    });
+                }
+            }
+        }
+    }
+
     fn collect_entropy_spans(
         &self,
         input: &str,
@@ -545,7 +758,13 @@ impl Redactor {
                 let abs_start = line_offset + tok_start + rel_start;
                 let abs_end = abs_start + candidate.len();
 
+                let is_braced_env_ref = abs_start >= 2
+                    && &input.as_bytes()[abs_start - 2..abs_start] == b"${"
+                    && input.as_bytes().get(abs_end) == Some(&b'}')
+                    && is_env_var_placeholder(&input[abs_start - 2..=abs_end]);
+
                 if candidate.len() < self.min_entropy_length
+                    || is_braced_env_ref
                     || occupied.overlaps(abs_start, abs_end)
                     || self.is_allowlisted(candidate)
                     || is_non_secret_token(candidate, line_is_git_or_digest)
@@ -582,8 +801,9 @@ impl Redactor {
             if line_is_git_or_digest {
                 return None;
             }
-            // Skip standard 40-char git SHA-1 and 64-char SHA-256 unless mixed case or unusual length
-            if token.len() == 40 || token.len() == 64 {
+            // Skip standard single-case 40-char git SHA-1 and 64-char SHA-256 digests,
+            // while still flagging mixed-case hex tokens of unusual casing.
+            if (token.len() == 40 || token.len() == 64) && !is_mixed_hex_case(token) {
                 return None;
             }
             if token.len() >= 32 && entropy >= self.hex_entropy_threshold {
@@ -614,6 +834,10 @@ impl Redactor {
             None
         }
     }
+}
+
+fn is_mixed_hex_case(token: &str) -> bool {
+    token.bytes().any(|b| b.is_ascii_lowercase()) && token.bytes().any(|b| b.is_ascii_uppercase())
 }
 
 /// Calculates the exact Shannon entropy (in bits per character) of `s`.
@@ -715,12 +939,24 @@ fn looks_like_relative_file_path(token: &str) -> bool {
     if token.contains('+') || token.ends_with('=') {
         return false;
     }
-    // High-entropy tokens with mixed upper/lower/digits and no common file extension are
-    // likely raw Base64 secrets containing `/` characters rather than relative paths.
+    // High-entropy tokens (or 40-char AWS-style Base64 blobs) with mixed upper/lower/digits and
+    // no common lowercase file extension are raw Base64 secrets containing `/` characters.
     let has_upper = token.bytes().any(|b| b.is_ascii_uppercase());
     let has_lower = token.bytes().any(|b| b.is_ascii_lowercase());
     let has_digit = token.bytes().any(|b| b.is_ascii_digit());
-    if token.len() >= 24 && has_upper && has_lower && has_digit && shannon_entropy(token) >= 4.5 {
+    let is_base64_40 = token.len() == 40
+        && has_upper
+        && has_lower
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'+' | b'='));
+    if is_base64_40
+        || (token.len() >= 24
+            && has_upper
+            && has_lower
+            && has_digit
+            && shannon_entropy(token) >= 4.0)
+    {
         let last_seg = token.rsplit('/').next().unwrap_or("");
         let has_extension = last_seg.rsplit_once('.').is_some_and(|(stem, ext)| {
             !stem.is_empty()
@@ -784,13 +1020,92 @@ fn is_non_secret_token(token: &str, line_is_git_or_digest: bool) -> bool {
             || token.starts_with("sha256:"))
 }
 
+fn is_span_placeholder(scan_input: &str, start: usize, end: usize) -> bool {
+    let slice = &scan_input[start..end];
+    if slice.starts_with("${") && scan_input.as_bytes().get(end) == Some(&b'}') {
+        return is_obvious_placeholder(&scan_input[start..=end]);
+    }
+    is_obvious_placeholder(slice)
+}
+
+fn is_non_sensitive_cookie_name(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "theme"
+            | "color_theme"
+            | "color-theme"
+            | "dark_mode"
+            | "dark-mode"
+            | "lang"
+            | "language"
+            | "locale"
+            | "tz"
+            | "timezone"
+            | "currency"
+            | "consent"
+            | "cookie_consent"
+            | "gdpr"
+            | "ui_mode"
+            | "layout"
+            | "sidebar"
+            | "view"
+            | "sort"
+            | "filter"
+            | "page"
+            | "per_page"
+    )
+}
+
+fn is_sensitive_cookie_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.starts_with("__host-")
+        || lower.starts_with("__secure-")
+        || matches!(
+            lower.as_str(),
+            "connect.sid" | "phpsessid" | "jsessionid" | "asp.net_sessionid"
+        )
+        || [
+            "sess", "sid", "auth", "token", "jwt", "csrf", "xsrf", "secret", "key", "cred",
+            "login", "sso", "oauth", "remember", "ticket",
+        ]
+        .iter()
+        .any(|kw| lower.contains(kw))
+}
+
+fn is_env_var_placeholder(s: &str) -> bool {
+    if let Some(inner) = s.strip_prefix("${").and_then(|rest| rest.strip_suffix('}')) {
+        let mut bytes = inner.bytes();
+        return bytes
+            .next()
+            .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+            && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b':' | b'-'));
+    }
+    if let Some(rest) = s.strip_prefix("$env:").or_else(|| s.strip_prefix("$ENV:")) {
+        let mut bytes = rest.bytes();
+        return bytes
+            .next()
+            .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+            && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_');
+    }
+    if let Some(rest) = s.strip_prefix('$') {
+        // Unbraced shell environment variable placeholders use uppercase `$_` / `$VAR_NAME`
+        // (whereas passwords like `$uperS3cret` or bcrypt `$2b$12$...` contain lowercase/digits/$).
+        let mut bytes = rest.bytes();
+        return rest.len() >= 2
+            && bytes
+                .next()
+                .is_some_and(|b| b.is_ascii_uppercase() || b == b'_')
+            && bytes.all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_');
+    }
+    false
+}
+
 fn is_obvious_placeholder(value: &str) -> bool {
     let trimmed = value.trim();
     if trimmed.is_empty() {
         return true;
     }
-    if trimmed.starts_with('$')
-        || trimmed.starts_with("${")
+    if is_env_var_placeholder(trimmed)
         || trimmed.starts_with('<')
         || trimmed.starts_with("{{")
         || trimmed.starts_with("[REDACTED")
@@ -801,7 +1116,7 @@ fn is_obvious_placeholder(value: &str) -> bool {
         return true;
     }
     let lower = trimmed.to_ascii_lowercase();
-    matches!(
+    if matches!(
         lower.as_str(),
         "true"
             | "false"
@@ -809,6 +1124,7 @@ fn is_obvious_placeholder(value: &str) -> bool {
             | "none"
             | "nil"
             | "undefined"
+            | "deleted"
             | "changeme"
             | "replace_me"
             | "replace-me"
@@ -823,10 +1139,19 @@ fn is_obvious_placeholder(value: &str) -> bool {
             | "dummy"
             | "test_token"
             | "localhost"
-    ) || lower.starts_with("your_")
+    ) {
+        return true;
+    }
+    let has_template_prefix = lower.starts_with("your_")
         || lower.starts_with("your-")
         || lower.starts_with("example_")
+        || lower.starts_with("example-")
         || lower.starts_with("dummy_")
+        || lower.starts_with("dummy-");
+    has_template_prefix
+        && trimmed.len() <= 32
+        && !trimmed.bytes().any(|b| b.is_ascii_digit())
+        && shannon_entropy(trimmed) < 3.8
 }
 
 /// Non-overlapping half-open byte intervals `[start, end)` supporting `O(log K)` overlap checks.
@@ -1210,5 +1535,277 @@ client-secret: synthetic_yaml_secret_67890
         assert_eq!(res.redactions_by_rule.get("ANTHROPIC_KEY"), Some(&500));
         assert!(!res.text.contains("ghp_"));
         assert!(!res.text.contains("sk-ant-"));
+    }
+
+    #[test]
+    fn redacts_json_aws_secret_and_session_tokens_even_without_entropy() {
+        let aws_secret = ["wJalrXUtnFEMI/K7MDENG/", "bPxRfiCYEXAMPLEKEY"].join("");
+        let aws_session = [
+            "FwoGZXIvYXdzEBYaDH0123456789abcdef",
+            "ghijklmnopqrstuvwxyzABCDEF0123456789==",
+        ]
+        .join("");
+        let log = format!(
+            "{{\"aws_secret_access_key\": \"{aws_secret}\", \"aws_session_token\": \"{aws_session}\"}}\n\
+             {{\"SecretAccessKey\": \"{aws_secret}\"}}\n"
+        );
+
+        let no_entropy_cfg = ScrubConfig {
+            redact_entropy: false,
+            ..ScrubConfig::default()
+        };
+        let redactor = Redactor::from_config(&no_entropy_cfg).expect("redactor");
+        let res = redactor.redact(&log);
+
+        assert!(res
+            .text
+            .contains("\"aws_secret_access_key\": \"[REDACTED:AWS_SECRET_KEY]\""));
+        assert!(res
+            .text
+            .contains("\"aws_session_token\": \"[REDACTED:AWS_SESSION_TOKEN]\""));
+        assert!(res
+            .text
+            .contains("\"SecretAccessKey\": \"[REDACTED:AWS_SECRET_KEY]\""));
+        assert!(!res.text.contains("wJalrXUtnFEMI"));
+        assert!(!res.text.contains("FwoGZXIvYXdz"));
+        assert_eq!(res.total_redactions, 3);
+    }
+
+    #[test]
+    fn redacts_dollar_passwords_bcrypt_your_prefix_secrets_and_short_jwts() {
+        let bcrypt = [
+            "$2b$12$",
+            "LQv3c1yqBWVHxkd0LHAkCOYz6TtxMQJqhN8/LewdBPj4oL2.7.1W.",
+        ]
+        .join("");
+        let short_jwt = [
+            "eyJhbGciOiJIUzI1NiJ9.",
+            "eyJ1IjoxfQ.",
+            "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c",
+        ]
+        .join("");
+        let log = format!(
+            "DB_PASSWORD=$uperS3cretPass99\n\
+             PASSWORD_HASH={bcrypt}\n\
+             API_KEY=your_prod_secret_9xK2mP7vQ4wL8nR1zB5cT3yF\n\
+             JWT={short_jwt}\n\
+             {{\"password\": \"correct horse battery staple\"}}\n\
+             ENV_REF=$DB_PASSWORD\n\
+             ENV_BRACE=${{DB_PASSWORD}}\n\
+             TEMPLATE=your_api_key_here\n"
+        );
+
+        let redactor = Redactor::from_config(&ScrubConfig::default()).expect("redactor");
+        let res = redactor.redact(&log);
+
+        assert!(res.text.contains("DB_PASSWORD=[REDACTED:GENERIC_SECRET]"));
+        assert!(res.text.contains("PASSWORD_HASH=[REDACTED:BCRYPT_HASH]"));
+        assert!(res.text.contains("API_KEY=[REDACTED:GENERIC_SECRET]"));
+        assert!(res.text.contains("JWT=[REDACTED:JWT_TOKEN]"));
+        assert!(res
+            .text
+            .contains("{\"password\": \"[REDACTED:GENERIC_SECRET]\"}"));
+        // True env-var references and low-entropy template placeholders remain unredacted.
+        assert!(res.text.contains("ENV_REF=$DB_PASSWORD"));
+        assert!(res.text.contains("ENV_BRACE=${DB_PASSWORD}"));
+        assert!(res.text.contains("TEMPLATE=your_api_key_here"));
+        assert!(!res.text.contains("$uperS3cretPass99"));
+        assert!(!res.text.contains("LQv3c1yqBWVHxkd0"));
+        assert!(!res.text.contains("your_prod_secret_9xK2"));
+        assert!(!res.text.contains("eyJ1IjoxfQ"));
+        assert!(!res.text.contains("correct horse battery staple"));
+    }
+
+    #[test]
+    fn redacts_clipaegis_parity_providers_curl_and_cookies() {
+        let supabase = ["sbp_", "0123456789abcdef0123456789abcdef01234567"].join("");
+        let telegram = ["123456789:AA", "HdqTcvCH1vGWJxfSeofSAs0K5PALDsaw99"].join("");
+        let twilio = ["SK", "0123456789abcdef0123456789abcdef"].join("");
+        let cloudflare = [
+            "v1.0-",
+            "0123456789abcdef01234567-",
+            "0123456789abcdef0123456789abcdef01234567",
+        ]
+        .join("");
+        let discord_bot = [
+            "MTIzNDU2Nzg5MDEyMzQ1Njc4OQ",
+            ".G1a2B3.",
+            "AbCdEfGhIjKlMnOpQrStUvWxYz012345",
+        ]
+        .join("");
+        let dockerhub = ["dckr_pat_", "AbCdEfGhIjKlMnOpQrStUvWxYz1"].join("");
+        let shopify = ["shpat_", "0123456789abcdef0123456789abcdef"].join("");
+        let notion = ["ntn_", "0123456789abcdefghijklmnopqrstuvwxyzABCDEF"].join("");
+        let linear = ["lin_api_", "0123456789abcdefghijklmnopqrstuvwxyzABCD"].join("");
+        let postman = [
+            "PMAK-",
+            "0123456789abcdef01234567-",
+            "0123456789abcdef0123456789abcdef01",
+        ]
+        .join("");
+        let databricks = ["dapi", "0123456789abcdef0123456789abcdef-2"].join("");
+        let grafana = ["glsa_", "0123456789abcdefghijklmnopqrstuvwxyz_1a2b3c4d"].join("");
+        let vault = ["hvs.", "CAESIJ1234567890abcdefghijklmnop"].join("");
+        let putty = [
+            "PuTTY-User-Key-File-3: ssh-rsa\n",
+            "Encryption: none\n",
+            "Private-Lines: 2\n",
+            "QUFBQkFRQzdTeW50aGV0aWNQdVRUWUtleURhdGExMjM0NTY=\n",
+            "Private-MAC: 0123456789abcdef0123456789abcdef01234567",
+        ]
+        .join("");
+
+        let log = format!(
+            "supa={supabase}\n\
+             tg={telegram}\n\
+             tw={twilio}\n\
+             cf={cloudflare}\n\
+             disc={discord_bot}\n\
+             dock={dockerhub}\n\
+             shop={shopify}\n\
+             not={notion}\n\
+             lin={linear}\n\
+             pm={postman}\n\
+             dbx={databricks}\n\
+             graf={grafana}\n\
+             vlt={vault}\n\
+             {putty}\n\
+             cmd=curl -sS -u admin:SuperSecretCurlPass99 https://api.example.com\n\
+             safe_docker=docker run -u 1000:1000 alpine\n\
+             Cookie: theme=dark; session_id=S3cr3tS3ss10nVal99; csrf_token=CsrfSecretVal88\n\
+             Set-Cookie: __Host-sid=HostCookieSecret1234; Path=/; HttpOnly; Secure\n"
+        );
+
+        let no_entropy_cfg = ScrubConfig {
+            redact_entropy: false,
+            ..ScrubConfig::default()
+        };
+        let redactor = Redactor::from_config(&no_entropy_cfg).expect("redactor");
+        let res = redactor.redact(&log);
+
+        assert!(res.text.contains("supa=[REDACTED:SUPABASE_TOKEN]"));
+        assert!(res.text.contains("tg=[REDACTED:TELEGRAM_BOT_TOKEN]"));
+        assert!(res.text.contains("tw=[REDACTED:TWILIO_API_KEY]"));
+        assert!(res.text.contains("cf=[REDACTED:CLOUDFLARE_KEY]"));
+        assert!(res.text.contains("disc=[REDACTED:DISCORD_BOT_TOKEN]"));
+        assert!(res.text.contains("dock=[REDACTED:DOCKERHUB_TOKEN]"));
+        assert!(res.text.contains("shop=[REDACTED:SHOPIFY_TOKEN]"));
+        assert!(res.text.contains("not=[REDACTED:NOTION_TOKEN]"));
+        assert!(res.text.contains("lin=[REDACTED:LINEAR_API_KEY]"));
+        assert!(res.text.contains("pm=[REDACTED:POSTMAN_API_KEY]"));
+        assert!(res.text.contains("dbx=[REDACTED:DATABRICKS_TOKEN]"));
+        assert!(res.text.contains("graf=[REDACTED:GRAFANA_TOKEN]"));
+        assert!(res.text.contains("vlt=[REDACTED:VAULT_TOKEN]"));
+        assert!(res.text.contains("[REDACTED:PUTTY_PRIVATE_KEY]"));
+        assert!(res
+            .text
+            .contains("curl -sS -u admin:[REDACTED:CURL_CREDENTIALS] https://api.example.com"));
+        assert!(res
+            .text
+            .contains("safe_docker=docker run -u 1000:1000 alpine"));
+        assert!(res.text.contains(
+            "Cookie: theme=dark; session_id=[REDACTED:COOKIE_SECRET]; csrf_token=[REDACTED:COOKIE_SECRET]"
+        ));
+        assert!(res
+            .text
+            .contains("Set-Cookie: __Host-sid=[REDACTED:COOKIE_SECRET]; Path=/; HttpOnly; Secure"));
+        assert!(!res.text.contains("SuperSecretCurlPass99"));
+        assert!(!res.text.contains("QUFBQkFRQzdTeW50aGV0aWM"));
+        assert!(!res.text.contains("S3cr3tS3ss10nVal99"));
+        assert!(!res.text.contains("HostCookieSecret1234"));
+    }
+
+    #[test]
+    fn regression_braced_env_ed25519_putty_matched_quotes_and_false_positives() {
+        let ed25519_putty = [
+            "PuTTY-User-Key-File-3: ssh-ed25519\n",
+            "Encryption: none\n",
+            "Comment: ed25519-key-20261228\n",
+            "Public-Lines: 2\n",
+            "AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9\n",
+            "GKJl\n",
+            "Private-Lines: 1\n",
+            "AAAAIA1234567890abcdefghijklmnopqrstuvwxyzABCDEF\n",
+            "Private-MAC: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        ]
+        .join("");
+
+        let log = format!(
+            "API_KEY=${{DB_PASSWORD}}\n\
+             Authorization: Bearer ${{API_TOKEN}}\n\
+             Cookie: session_id=${{SESSION_ID}}\n\
+             UNCLOSED_TOKEN=${{uperS3cret123\n\
+             {ed25519_putty}\n\
+             AfterPuTTY\n\
+             {{\"password\": \"mySuperSecret'123456\"}}\n\
+             {{'password': 'myOtherSecret\"654321'}}\n\
+             image=myapp:v1.0-rc1-20261228-feature-refactor-authentication\n\
+             target=v1.0-ubuntu-24-04-x86_64-unknown-linux-gnu\n\
+             chain=curl -fsSL https://example.com/install.sh && docker run -u 1000:1000 alpine\n\
+             INFO sid=us-east-1 session=integration_suite\n\
+             session_id=550e8400-e29b-41d4-a716-446655440000\n\
+             url=https://api.example.com/v1?session_id=abc12345&format=json&page=2\n\
+             Cookie: theme=dark_mode_enabled; custom_auth=SuperSecretCookie99\n"
+        );
+
+        for redact_entropy in [true, false] {
+            let cfg = ScrubConfig {
+                redact_entropy,
+                ..ScrubConfig::default()
+            };
+            let redactor = Redactor::from_config(&cfg).expect("redactor");
+            let res = redactor.redact(&log);
+
+            // 1. Braced `${VAR}` placeholders stay unredacted while unclosed `${uperS3cret123` is redacted
+            assert!(res.text.contains("API_KEY=${DB_PASSWORD}\n"));
+            assert!(res.text.contains("Authorization: Bearer ${API_TOKEN}\n"));
+            assert!(res.text.contains("Cookie: session_id=${SESSION_ID}\n"));
+            assert!(res
+                .text
+                .contains("UNCLOSED_TOKEN=[REDACTED:GENERIC_SECRET]\n"));
+            assert!(!res.text.contains("${uperS3cret123"));
+
+            // 2. Complete ssh-ed25519 `.ppk` with 4-char `GKJl` line is fully redacted up to Private-MAC
+            assert!(res
+                .text
+                .contains("[REDACTED:PUTTY_PRIVATE_KEY]\nAfterPuTTY\n"));
+            assert!(!res.text.contains("Private-Lines: 1"));
+            assert!(!res.text.contains("AAAAIA1234567890"));
+            assert!(!res.text.contains("Private-MAC:"));
+
+            // 3. Matched password quotes redact full password without leaking suffix after inner quote
+            assert!(res
+                .text
+                .contains("{\"password\": \"[REDACTED:GENERIC_SECRET]\"}\n"));
+            assert!(res
+                .text
+                .contains("{'password': '[REDACTED:GENERIC_SECRET]'}\n"));
+            assert!(!res.text.contains("'123456"));
+            assert!(!res.text.contains("\"654321"));
+
+            // 4. Zero false positives on release tags, chained docker -u, non-header sid/session, URLs, and theme cookies
+            assert!(res
+                .text
+                .contains("image=myapp:v1.0-rc1-20261228-feature-refactor-authentication\n"));
+            assert!(res
+                .text
+                .contains("target=v1.0-ubuntu-24-04-x86_64-unknown-linux-gnu\n"));
+            assert!(res.text.contains(
+                "chain=curl -fsSL https://example.com/install.sh && docker run -u 1000:1000 alpine\n"
+            ));
+            assert!(res
+                .text
+                .contains("INFO sid=us-east-1 session=integration_suite\n"));
+            assert!(res
+                .text
+                .contains("session_id=550e8400-e29b-41d4-a716-446655440000\n"));
+            assert!(res.text.contains(
+                "url=https://api.example.com/v1?session_id=abc12345&format=json&page=2\n"
+            ));
+            assert!(res.text.contains(
+                "Cookie: theme=dark_mode_enabled; custom_auth=[REDACTED:COOKIE_SECRET]\n"
+            ));
+            assert!(!res.text.contains("SuperSecretCookie99"));
+        }
     }
 }

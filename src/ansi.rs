@@ -185,7 +185,24 @@ fn process_with_virtual_terminal(input: &str, strip_ansi: bool) -> AnsiOutput {
         // UTF-8 C1 CSI (U+009B -> 0xC2 0x9B)
         if b == 0xC2 && i + 1 < bytes.len() && bytes[i + 1] == 0x9B {
             let (next_idx, action) = parse_csi_body(bytes, i + 2);
-            ansi_stripped += 1;
+            if strip_ansi {
+                ansi_stripped += 1;
+            } else if matches!(action, EscAction::Other) {
+                if let Ok(seq) = std::str::from_utf8(&bytes[i..next_idx]) {
+                    prepare_write(
+                        &mut lines,
+                        cursor_row,
+                        &mut rewriting_line,
+                        &mut line_just_erased,
+                        &mut rewrites_collapsed,
+                    );
+                    lines[cursor_row].push_str(seq);
+                }
+                i = next_idx;
+                continue;
+            } else {
+                ansi_stripped += 1;
+            }
             apply_esc_action(
                 action,
                 &mut lines,
@@ -451,16 +468,18 @@ fn parse_csi_body(bytes: &[u8], mut idx: usize) -> (usize, EscAction) {
     while idx < bytes.len() && (0x20..=0x2F).contains(&bytes[idx]) {
         idx += 1;
     }
-    if idx >= bytes.len() {
-        return (idx, EscAction::Other);
+    if idx < bytes.len() && (0x40..=0x7E).contains(&bytes[idx]) {
+        let final_byte = bytes[idx];
+        idx += 1;
+
+        let params = &bytes[param_start..param_end];
+        let action = interpret_csi(params, final_byte);
+        return (idx, action);
     }
 
-    let final_byte = bytes[idx];
-    idx += 1;
-
-    let params = &bytes[param_start..param_end];
-    let action = interpret_csi(params, final_byte);
-    (idx, action)
+    // Malformed or truncated CSI sequence: leave non-CSI bytes (including multi-byte UTF-8 lead
+    // bytes) intact so iteration remains on valid UTF-8 character boundaries.
+    (idx, EscAction::Other)
 }
 
 /// Interprets a CSI sequence's parameters and final byte into a lightweight [`EscAction`].
@@ -637,5 +656,47 @@ mod tests {
         let res = process_ansi(raw, true, true);
         assert_eq!(res.text, "done\n");
         assert!(res.inline_rewrites_collapsed >= 3);
+    }
+
+    #[test]
+    fn malformed_csi_followed_by_multibyte_utf8_never_panics() {
+        let cases = [
+            ("\x1b[مhello\n", "مhello\n"),
+            ("\u{009B}مhello\n", "مhello\n"),
+            ("\x1b[🚀hello\n", "🚀hello\n"),
+            ("\u{009B}🚀hello\n", "🚀hello\n"),
+            ("\x1b[12;3⠋spinner\n", "⠋spinner\n"),
+            ("\x1b[漢字\n", "漢字\n"),
+        ];
+
+        for (raw, expected_stripped) in cases {
+            // 1. Virtual terminal path (strip_ansi = true)
+            let vt_stripped = process_ansi(raw, true, true);
+            assert_eq!(vt_stripped.text, expected_stripped);
+
+            // 2. Fast strip_ansi_only path (collapse_inline_rewrites = false)
+            let fast_stripped = process_ansi(raw, true, false);
+            assert_eq!(fast_stripped.text, expected_stripped);
+
+            // 3. Virtual terminal path preserving ANSI (strip_ansi = false)
+            let vt_preserved = process_ansi(raw, false, true);
+            assert!(vt_preserved.text.ends_with(expected_stripped));
+
+            // 4. Byte-mapped ANSI stripper used by Redactor under --preset redact-only / --no-ansi
+            let (mapped_text, byte_map) = strip_ansi_with_byte_map(raw);
+            assert_eq!(mapped_text, expected_stripped);
+            assert_eq!(byte_map.len(), mapped_text.len());
+            for (&orig_idx, stripped_byte) in byte_map.iter().zip(mapped_text.bytes()) {
+                assert_eq!(raw.as_bytes()[orig_idx], stripped_byte);
+            }
+        }
+    }
+
+    #[test]
+    fn preserves_c1_csi_styling_when_strip_ansi_is_false() {
+        let raw = "\u{009B}31mRED\u{009B}0m\n";
+        let res = process_ansi(raw, false, true);
+        assert_eq!(res.text, "\u{009B}31mRED\u{009B}0m\n");
+        assert_eq!(res.ansi_sequences_stripped, 0);
     }
 }
