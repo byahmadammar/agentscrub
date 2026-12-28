@@ -54,8 +54,9 @@ fn mcp_full_handshake_tools_and_security_defaults() {
     )
     .expect("write log file");
 
+    let root_arg = dir.path().to_str().expect("utf8 dir");
     let responses = run_mcp_session(
-        &[],
+        &["--allow-root", root_arg],
         &[
             json!({
                 "jsonrpc": "2.0",
@@ -246,6 +247,7 @@ fn mcp_allow_exec_enables_run_and_scrub_tool() {
 #[test]
 fn mcp_scrub_file_rejects_non_regular_files() {
     let dir = tempfile::tempdir().expect("tempdir");
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut requests = vec![json!({
         "jsonrpc": "2.0",
         "id": 1,
@@ -273,7 +275,7 @@ fn mcp_scrub_file_rejects_non_regular_files() {
         }
     }));
 
-    let responses = run_mcp_session(&[], &requests);
+    let responses = run_mcp_session(&["--allow-any-root"], &requests);
     assert_eq!(responses.len(), requests.len());
     for resp in &responses {
         assert_eq!(resp["result"]["isError"], true);
@@ -297,8 +299,14 @@ fn mcp_preserves_operator_custom_rules_across_presets_and_blocks_redaction_bypas
     )
     .expect("write synthetic env");
 
+    let root_arg = dir.path().to_str().expect("utf8 dir");
     let responses = run_mcp_session(
-        &["--custom-rule", "SYNTH_CORP=SYNTH-\\d{12}"],
+        &[
+            "--allow-root",
+            root_arg,
+            "--custom-rule",
+            "SYNTH_CORP=SYNTH-\\d{12}",
+        ],
         &[
             // Passing `preset` must NOT wipe operator-configured `--custom-rule`
             json!({
@@ -381,4 +389,182 @@ fn mcp_preserves_operator_custom_rules_across_presets_and_blocks_redaction_bypas
     assert!(out4.contains("[REDACTED:GITHUB_TOKEN]"));
     assert!(!out4.contains("SYNTH-998877665544"));
     assert!(!out4.contains("ghp_1234567890"));
+}
+
+#[cfg(unix)]
+#[test]
+fn mcp_run_and_scrub_head_cannot_steal_subsequent_jsonrpc_ping() {
+    let responses = run_mcp_session(
+        &["--allow-exec"],
+        &[
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "run_and_scrub",
+                    "arguments": {
+                        "program": "head",
+                        "args": ["-n", "1"]
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "ping"
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "ping"
+            }),
+        ],
+    );
+
+    assert_eq!(
+        responses.len(),
+        3,
+        "child process stole a JSON-RPC frame from MCP stdin: {responses:?}"
+    );
+    assert_eq!(responses[0]["id"], 1);
+    assert_eq!(responses[0]["result"]["isError"], false);
+    assert_eq!(responses[0]["result"]["structuredContent"]["output"], "");
+    assert_eq!(responses[1]["id"], 2);
+    assert_eq!(responses[1]["result"], json!({}));
+    assert_eq!(responses[2]["id"], 3);
+    assert_eq!(responses[2]["result"], json!({}));
+}
+
+#[test]
+fn mcp_survives_malformed_csi_utf8_enforces_root_jail_and_clamps_entropy() {
+    let outside = tempdir().expect("outside tempdir");
+    let secret_outside = outside.path().join("host_secret.txt");
+    fs::write(&secret_outside, "HOST_PRIVATE_PAYLOAD\n").expect("write");
+
+    let responses = run_mcp_session(
+        &[],
+        &[
+            // 1. Malformed CSI followed by Arabic/emoji across default and redact-only
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "scrub_log",
+                    "arguments": {
+                        "text": "\u{001b}[مhello\n\u{009b}مworld\n\u{001b}[🚀rocket\n",
+                        "preset": "redact-only"
+                    }
+                }
+            }),
+            // 2. Default CWD workspace jail blocks arbitrary outside filesystem read
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "scrub_file",
+                    "arguments": {
+                        "path": secret_outside.to_string_lossy()
+                    }
+                }
+            }),
+            // 3. Entropy clamping prevents weakening operator entropy threshold via 5.9
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "scrub_log",
+                    "arguments": {
+                        "text": "mystery_blob=9xK2mP7vQ4wL8nR1zB5cT3yF6hJ0dG8sA4eU\n",
+                        "entropy_threshold": 5.9
+                    }
+                }
+            }),
+            // 4. Null id rejected with -32600
+            json!({
+                "jsonrpc": "2.0",
+                "id": null,
+                "method": "ping"
+            }),
+        ],
+    );
+
+    assert_eq!(responses.len(), 4);
+    assert_eq!(responses[0]["result"]["isError"], false);
+    let utf8_out = responses[0]["result"]["structuredContent"]["output"]
+        .as_str()
+        .expect("utf8_out");
+    assert!(utf8_out.contains("مhello"));
+    assert!(utf8_out.contains("🚀rocket"));
+
+    assert_eq!(responses[1]["result"]["isError"], true);
+    assert!(!responses[1].to_string().contains("HOST_PRIVATE_PAYLOAD"));
+
+    assert_eq!(responses[2]["result"]["isError"], false);
+    let entropy_out = responses[2]["result"]["structuredContent"]["output"]
+        .as_str()
+        .expect("entropy_out");
+    assert!(entropy_out.contains("[REDACTED:HIGH_ENTROPY_SECRET]"));
+
+    assert_eq!(responses[3]["error"]["code"], -32600);
+}
+
+#[cfg(unix)]
+#[test]
+fn mcp_run_and_scrub_enforces_timeout_and_output_cap_then_recovers() {
+    let responses = run_mcp_session(
+        &["--allow-exec"],
+        &[
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "run_and_scrub",
+                    "arguments": {
+                        "program": "sleep",
+                        "args": ["10"],
+                        "timeout_ms": 80
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "run_and_scrub",
+                    "arguments": {
+                        "program": "yes",
+                        "args": ["flood_line"],
+                        "max_output_bytes": 1024
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "ping"
+            }),
+        ],
+    );
+
+    assert_eq!(responses.len(), 3);
+    assert_eq!(responses[0]["result"]["isError"], true);
+    assert!(responses[0]["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("timed out"));
+
+    assert_eq!(responses[1]["result"]["isError"], true);
+    assert!(responses[1]["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("exceeded maximum limit"));
+
+    assert_eq!(responses[2]["id"], 3);
+    assert_eq!(responses[2]["result"], json!({}));
 }

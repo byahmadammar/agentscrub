@@ -307,3 +307,140 @@ fn cli_output_preserves_existing_file_when_write_fails_midway() {
         "staging temp file must be cleaned up on write failure: {leaked_temps:?}"
     );
 }
+
+#[test]
+fn cli_handles_malformed_csi_before_multibyte_utf8_and_preserves_c1_under_no_ansi() {
+    let payload = "\x1b[مhello\n\u{009B}مworld\n\x1b[🚀rocket\n\u{009B}31mRED_C1\u{009B}0m\n";
+
+    for flags in [
+        vec![],
+        vec!["--no-progress"],
+        vec!["--no-ansi"],
+        vec!["--preset", "redact-only"],
+    ] {
+        let mut child = Command::new(bin_path())
+            .args(&flags)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn cli");
+
+        child
+            .stdin
+            .as_mut()
+            .expect("stdin")
+            .write_all(payload.as_bytes())
+            .expect("write payload");
+
+        let out = child.wait_with_output().expect("wait");
+        assert!(
+            out.status.success(),
+            "CLI panicked/failed with flags {flags:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8(out.stdout).expect("utf8");
+        assert!(stdout.contains("مhello"));
+        assert!(stdout.contains("مworld"));
+        assert!(stdout.contains("🚀rocket"));
+        if flags.contains(&"--no-ansi") || flags.contains(&"redact-only") {
+            assert!(
+                stdout.contains("\u{009B}31mRED_C1\u{009B}0m"),
+                "C1 CSI stripped unexpectedly under {flags:?}: {stdout:?}"
+            );
+        } else {
+            assert!(!stdout.contains('\u{009B}'));
+        }
+    }
+}
+
+#[test]
+fn cli_enforces_strict_max_lines_and_aggressive_two_line_non_inflation() {
+    let mut lines = vec!["ERROR: root cause failure at startup".to_string()];
+    for i in 1..=34 {
+        if i % 5 == 0 && i <= 25 {
+            lines.push(format!("ERROR: cascade failure #{i}"));
+        } else {
+            lines.push(format!("INFO background step {i} ok"));
+        }
+    }
+    let input = format!("{}\n", lines.join("\n"));
+
+    let mut child = Command::new(bin_path())
+        .args(["--max-lines", "5", "--no-fuzzy-dedup"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn");
+    child
+        .stdin
+        .as_mut()
+        .expect("stdin")
+        .write_all(input.as_bytes())
+        .expect("write");
+    let out = child.wait_with_output().expect("wait");
+    assert!(out.status.success());
+    let stdout = String::from_utf8(out.stdout).expect("utf8");
+    assert!(
+        stdout.lines().count() <= 5,
+        "expected <= 5 lines, got {}:\n{stdout}",
+        stdout.lines().count()
+    );
+    assert!(stdout.contains("ERROR: root cause failure at startup"));
+
+    // 2-line input under --preset aggressive must not inflate into a collapsed marker
+    let two_lines = "INFO job 1 ok\nINFO job 2 ok\n";
+    let mut agg = Command::new(bin_path())
+        .args(["--preset", "aggressive"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn");
+    agg.stdin
+        .as_mut()
+        .expect("stdin")
+        .write_all(two_lines.as_bytes())
+        .expect("write");
+    let agg_out = agg.wait_with_output().expect("wait");
+    assert!(agg_out.status.success());
+    assert_eq!(String::from_utf8(agg_out.stdout).expect("utf8"), two_lines);
+}
+
+#[test]
+fn cli_redacts_json_aws_and_new_provider_secrets_without_entropy() {
+    let aws_secret = ["wJalrXUtnFEMI/K7MDENG/", "bPxRfiCYEXAMPLEKEY"].join("");
+    let supabase = ["sbp_", "0123456789abcdef0123456789abcdef01234567"].join("");
+    let telegram = ["123456789:AA", "HdqTcvCH1vGWJxfSeofSAs0K5PALDsaw99"].join("");
+    let twilio = ["SK", "0123456789abcdef0123456789abcdef"].join("");
+    let input = format!(
+        "{{\"aws_secret_access_key\": \"{aws_secret}\"}}\n\
+         SUPABASE={supabase}\n\
+         TG={telegram}\n\
+         TWILIO={twilio}\n\
+         curl -u admin:SuperSecretPassword123 https://example.com\n"
+    );
+
+    let mut child = Command::new(bin_path())
+        .args(["--no-entropy"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn");
+    child
+        .stdin
+        .as_mut()
+        .expect("stdin")
+        .write_all(input.as_bytes())
+        .expect("write");
+    let out = child.wait_with_output().expect("wait");
+    assert!(out.status.success());
+    let stdout = String::from_utf8(out.stdout).expect("utf8");
+
+    assert!(stdout.contains("\"aws_secret_access_key\": \"[REDACTED:AWS_SECRET_KEY]\""));
+    assert!(stdout.contains("SUPABASE=[REDACTED:SUPABASE_TOKEN]"));
+    assert!(stdout.contains("TG=[REDACTED:TELEGRAM_BOT_TOKEN]"));
+    assert!(stdout.contains("TWILIO=[REDACTED:TWILIO_API_KEY]"));
+    assert!(stdout.contains("curl -u admin:[REDACTED:CURL_CREDENTIALS] https://example.com"));
+    assert!(!stdout.contains("wJalrXUtnFEMI"));
+    assert!(!stdout.contains("SuperSecretPassword123"));
+}

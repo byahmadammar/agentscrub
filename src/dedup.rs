@@ -12,7 +12,7 @@
 use crate::config::ScrubConfig;
 use regex::Regex;
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::LazyLock;
 
 /// Output of the deduplication stage.
@@ -46,17 +46,23 @@ struct TaggedLine {
     text: String,
     protected: bool,
     is_error_anchor: bool,
+    is_primary_error: bool,
 }
 
-static ERROR_RE: LazyLock<Regex> = LazyLock::new(|| {
+static STRONG_ERROR_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r"(?x)
-        (?:^|\s)error(?:\[E\d+\])?:
+        (?:^|\s|\[)ERROR(?:\]|:|\s|$)
+        | (?i:\[error\]|\blevel\s*[:=]\s*[\x22']?error\b|[\x22'](?:level|severity)[\x22']\s*:\s*[\x22']error[\x22'])
         | \bpanicked\s+at\b
         | ^thread\s+'[^']+'\s+panicked
         | ^panic:
+        | ^goroutine\s+\d+\s+\[
+        | (?:^|\s)\S+\.go:\d+:\d+:
         | ^Traceback\s+\(most\s+recent\s+call\s+last\):
-        | \b(?:SyntaxError|TypeError|ValueError|KeyError|AttributeError|ImportError|ModuleNotFoundError|RuntimeError|AssertionError|ReferenceError|RangeError|ZeroDivisionError|NullPointerException|Segfault)\b
+        | ^Exception\s+in\s+thread\b
+        | \b[A-Z][A-Za-z0-9_.]*(?:Exception|Error):
+        | \b(?:SyntaxError|TypeError|ValueError|KeyError|AttributeError|ImportError|ModuleNotFoundError|RuntimeError|AssertionError|ReferenceError|RangeError|ZeroDivisionError|NullPointerException|IllegalStateException|IllegalArgumentException|IOException|OutOfMemoryError|StackOverflowError|Segfault)\b
         | \bUnhandledPromiseRejection\b
         | ^npm\s+ERR!
         | ^FAILED\s+
@@ -64,24 +70,33 @@ static ERROR_RE: LazyLock<Regex> = LazyLock::new(|| {
         | ^FAIL(?:\s+|\t)
         | \btest\s+\S+\s+\.\.\.\s+FAILED\b
         | ^E\s{4,}
-        | \bfatal\s+error:
+        | (?i:\bfatal\s+error:)
         | \bundefined\s+reference\s+to\b
-        | \bsegmentation\s+fault\b
+        | (?i:\bsegmentation\s+fault\b)
         | \bAddressSanitizer\b
-        | \bassertion\s+`[^`]+`\s+failed\b
-        | (?i)\b(?:FATAL|CRITICAL|SEVERE)\b
-        | (?i)(?:^|\s|\[)ERROR(?:\]|:|\s)
-        | (?i)\bexit\s+(?:code|status):?\s*[1-9]\d*\b
-        | (?i)\b(?:build|compilation|command)\s+failed\b
+        | (?i:\bassertion\s+(?:[`'][^`'\r\n]+[`']\s+)?failed\b)
+        | (?i:\b(?:FATAL|CRITICAL|SEVERE)\b)
+        | (?i:\bexit\s+(?:code|status):?\s*[1-9]\d*\b)
+        | (?i:\b(?:build|compilation|command)\s+failed\b)
         ",
     )
-    .expect("valid error regex")
+    .expect("valid strong error regex")
+});
+
+static COLON_ERROR_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?:^|\s)(?i:error)(?:\[[A-Z0-9]+\])?:").expect("valid colon error regex")
+});
+
+static BENIGN_COLON_ERROR_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(?:no|0|zero|without)\s+errors?:").expect("valid benign colon error regex")
 });
 
 static CONTINUATION_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r#"(?x)
         ^\s+at\s+\S+
+        | ^\s+\.\.\.\s+\d+\s+more\b
+        | ^\t\S+\.go:\d+
         | ^\s+File\s+"[^"]+",\s+line\s+\d+
         | ^\s*\d+:\s+(?:0x[0-9a-fA-F]+|[a-zA-Z_][\w:<>]+)
         | ^\s*-->\s+\S+:\d+:\d+
@@ -143,11 +158,13 @@ pub fn classify_line(line: &str) -> LineKind {
     if line.trim().is_empty() {
         return LineKind::Blank;
     }
-    if ERROR_RE.is_match(line) {
-        return LineKind::Error;
-    }
     if SUMMARY_RE.is_match(line) {
         return LineKind::Summary;
+    }
+    if STRONG_ERROR_RE.is_match(line)
+        || (COLON_ERROR_RE.is_match(line) && !BENIGN_COLON_ERROR_RE.is_match(line))
+    {
+        return LineKind::Error;
     }
     if CONTINUATION_RE.is_match(line) {
         return LineKind::ErrorContinuation;
@@ -173,11 +190,13 @@ pub fn deduplicate_lines(input: &str, config: &ScrubConfig) -> DedupOutput {
     let kinds: Vec<LineKind> = raw_lines.iter().map(|l| classify_line(l)).collect();
     let mut protected = vec![false; raw_lines.len()];
     let mut error_anchor = vec![false; raw_lines.len()];
+    let mut primary_error = vec![false; raw_lines.len()];
 
     for (idx, &kind) in kinds.iter().enumerate() {
         match kind {
             LineKind::Error => {
                 error_anchor[idx] = true;
+                primary_error[idx] = true;
                 let start = idx.saturating_sub(config.context_before);
                 let mut end = (idx + config.context_after).min(raw_lines.len().saturating_sub(1));
 
@@ -218,6 +237,7 @@ pub fn deduplicate_lines(input: &str, config: &ScrubConfig) -> DedupOutput {
             text: s.to_string(),
             protected: protected[i],
             is_error_anchor: error_anchor[i],
+            is_primary_error: primary_error[i],
         })
         .collect();
 
@@ -319,6 +339,7 @@ fn collapse_exact_consecutive(mut lines: Vec<TaggedLine>) -> Vec<TaggedLine> {
                     text: format!("  ... [{omitted} identical lines omitted]"),
                     protected: true,
                     is_error_anchor: false,
+                    is_primary_error: false,
                 });
                 for slot in &mut lines[end - 3..end] {
                     out.push(std::mem::take(slot));
@@ -336,6 +357,7 @@ fn collapse_exact_consecutive(mut lines: Vec<TaggedLine>) -> Vec<TaggedLine> {
                 text: format!("  ... [repeated {extra} more {}]", plural_time(extra)),
                 protected: false,
                 is_error_anchor: false,
+                is_primary_error: false,
             });
         }
 
@@ -399,6 +421,7 @@ fn collapse_repeating_cycles(mut lines: Vec<TaggedLine>) -> Vec<TaggedLine> {
                 ),
                 protected: false,
                 is_error_anchor: false,
+                is_primary_error: false,
             });
             i += period * reps;
         } else {
@@ -439,6 +462,7 @@ fn collapse_fuzzy_consecutive(mut lines: Vec<TaggedLine>, min_run: usize) -> Vec
                         text: "  ... [1 similar line collapsed]".to_string(),
                         protected: false,
                         is_error_anchor: false,
+                        is_primary_error: false,
                     });
                 } else {
                     let middle = run_len - 2;
@@ -449,6 +473,7 @@ fn collapse_fuzzy_consecutive(mut lines: Vec<TaggedLine>, min_run: usize) -> Vec
                         ),
                         protected: false,
                         is_error_anchor: false,
+                        is_primary_error: false,
                     });
                     out.push(std::mem::take(&mut lines[end - 1]));
                 }
@@ -479,6 +504,7 @@ fn cap_global_non_error_repeats(lines: Vec<TaggedLine>, max_occurrences: usize) 
                 ),
                 protected: false,
                 is_error_anchor: false,
+                is_primary_error: false,
             });
             *suppressed = 0;
         }
@@ -507,7 +533,41 @@ fn cap_global_non_error_repeats(lines: Vec<TaggedLine>, max_occurrences: usize) 
     out
 }
 
-/// Trims lines down to `limit`, keeping error anchors, protected context, and head/tail lines.
+fn marginal_budget_cost(keep: &[bool], idx: usize) -> usize {
+    let total = keep.len();
+    let left_kept = idx == 0 || keep[idx - 1];
+    let right_kept = idx + 1 == total || keep[idx + 1];
+    match (left_kept, right_kept) {
+        (true, true) => 0,
+        (true, false) | (false, true) => 1,
+        (false, false) => 2,
+    }
+}
+
+fn try_keep_line(
+    keep: &mut [bool],
+    cost: &mut usize,
+    kept_count: &mut usize,
+    limit: usize,
+    idx: usize,
+) -> bool {
+    if keep[idx] {
+        return false;
+    }
+    let delta = marginal_budget_cost(keep, idx);
+    if *cost + delta <= limit {
+        keep[idx] = true;
+        *cost += delta;
+        *kept_count += 1;
+        true
+    } else {
+        false
+    }
+}
+
+/// Trims lines down to at most `limit` total output lines (counting omission markers inside `limit`),
+/// preserving the earliest root-cause error anchor alongside latest error/summary anchors, protected
+/// context, and head/tail lines.
 fn apply_max_lines_budget(lines: Vec<TaggedLine>, limit: usize) -> Vec<TaggedLine> {
     let total = lines.len();
     if total <= limit {
@@ -515,72 +575,116 @@ fn apply_max_lines_budget(lines: Vec<TaggedLine>, limit: usize) -> Vec<TaggedLin
     }
 
     let mut keep = vec![false; total];
+    // `cost` tracks exact emitted lines `K + G` (kept lines + maximal unkept gap markers).
+    // Initially 0 lines are kept and 1 full-range gap exists, so `cost = 1`.
+    let mut cost = 1usize;
     let mut kept_count = 0usize;
 
-    // Priority 1: Direct error/summary anchors (scanning from bottom up so latest errors win).
+    // Priority 1a: Preserve earliest root-cause `LineKind::Error` anchor so cascading errors
+    // never push the initial failure out of the budget.
+    let first_primary_error = lines.iter().position(|l| l.is_primary_error);
+    if let Some(root_idx) = first_primary_error {
+        try_keep_line(&mut keep, &mut cost, &mut kept_count, limit, root_idx);
+    }
+
+    // Priority 1b: Latest error and summary anchors (scanning bottom-up so final failures/summaries win).
     for i in (0..total).rev() {
-        if kept_count >= limit {
-            break;
-        }
         if lines[i].is_error_anchor {
-            keep[i] = true;
-            kept_count += 1;
+            try_keep_line(&mut keep, &mut cost, &mut kept_count, limit, i);
         }
     }
 
-    // Priority 2: Protected context lines around errors (bottom up).
+    // Small-limit error anchor fallback (`limit <= 2` when all error/summary anchors are strictly
+    // interior so `1 + 2 > limit`): emit the highest-priority error anchor BEFORE Priority 2b can
+    // consume the budget with a trailing `protected` context line at `total - 1`.
+    if kept_count == 0 {
+        if let Some(best_idx) =
+            first_primary_error.or_else(|| (0..total).rev().find(|&i| lines[i].is_error_anchor))
+        {
+            return emit_small_limit_single_line(&lines, total, limit, best_idx);
+        }
+    }
+
+    // Priority 2a: Immediate forward diagnostic/location lines right after the root-cause error
+    // (capped to half of remaining budget so latest error context also gets space).
+    if let Some(root_idx) = first_primary_error {
+        if keep[root_idx] {
+            let root_ctx_cap = limit.saturating_sub(cost) / 2;
+            let mut added = 0usize;
+            for (i, line) in lines.iter().enumerate().skip(root_idx + 1) {
+                if added >= root_ctx_cap || !line.protected {
+                    break;
+                }
+                if try_keep_line(&mut keep, &mut cost, &mut kept_count, limit, i) {
+                    added += 1;
+                }
+            }
+        }
+    }
+
+    // Priority 2b: Protected context lines around errors (preferring lines adjacent to kept anchors
+    // first since they cost +1 instead of +2, then remaining protected lines bottom-up).
     for i in (0..total).rev() {
-        if kept_count >= limit {
-            break;
+        if lines[i].protected && marginal_budget_cost(&keep, i) <= 1 {
+            try_keep_line(&mut keep, &mut cost, &mut kept_count, limit, i);
         }
-        if lines[i].protected && !keep[i] {
-            keep[i] = true;
-            kept_count += 1;
+    }
+    for i in (0..total).rev() {
+        if lines[i].protected {
+            try_keep_line(&mut keep, &mut cost, &mut kept_count, limit, i);
         }
     }
 
-    // Priority 3: Split remaining budget between tail (70%) and head (30%).
-    let remaining = limit.saturating_sub(kept_count);
+    if kept_count == 0 {
+        if let Some(best_idx) = (0..total).rev().find(|&i| lines[i].protected) {
+            return emit_small_limit_single_line(&lines, total, limit, best_idx);
+        }
+    }
+
+    // Priority 3: Split remaining line budget between head (30%) and tail (70%).
+    let remaining = limit.saturating_sub(cost);
     let head_budget = remaining * 3 / 10;
-    let tail_budget = remaining.saturating_sub(head_budget);
 
     let mut head_taken = 0usize;
-    for slot in &mut keep {
+    for i in 0..total {
         if head_taken >= head_budget {
             break;
         }
-        if !*slot {
-            *slot = true;
+        if try_keep_line(&mut keep, &mut cost, &mut kept_count, limit, i) {
             head_taken += 1;
         }
     }
 
-    let mut tail_taken = 0usize;
-    for slot in keep.iter_mut().rev() {
-        if tail_taken >= tail_budget {
+    for i in (0..total).rev() {
+        if cost >= limit {
             break;
         }
-        if !*slot {
-            *slot = true;
-            tail_taken += 1;
+        try_keep_line(&mut keep, &mut cost, &mut kept_count, limit, i);
+    }
+
+    // Priority 4: Close any 1-line unkept gap (`marginal_budget_cost == 0`) with the actual line
+    // instead of wasting a line on `... [1 line omitted by max-lines budget]`.
+    for i in 0..total {
+        if !keep[i] && marginal_budget_cost(&keep, i) == 0 {
+            try_keep_line(&mut keep, &mut cost, &mut kept_count, limit, i);
         }
     }
 
+    if kept_count == 0 {
+        return emit_small_limit_single_line(&lines, total, limit, 0);
+    }
+
     // Assemble output, inserting compact omission markers where gaps occurred.
-    let kept_indices: Vec<usize> = keep
-        .iter()
-        .enumerate()
-        .filter_map(|(idx, &k)| k.then_some(idx))
-        .collect();
-
-    let mut result = Vec::with_capacity(limit + 4);
+    let mut result = Vec::with_capacity(limit);
     let mut prev_idx: Option<usize> = None;
-    let mut seen_gaps: HashSet<usize> = HashSet::new();
 
-    for idx in kept_indices {
+    for (idx, &is_kept) in keep.iter().enumerate() {
+        if !is_kept {
+            continue;
+        }
         if let Some(prev) = prev_idx {
             let gap = idx - prev - 1;
-            if gap > 0 && seen_gaps.insert(prev) {
+            if gap > 0 {
                 result.push(TaggedLine {
                     text: format!(
                         "... [{gap} {} omitted by max-lines budget]",
@@ -588,6 +692,7 @@ fn apply_max_lines_budget(lines: Vec<TaggedLine>, limit: usize) -> Vec<TaggedLin
                     ),
                     protected: false,
                     is_error_anchor: false,
+                    is_primary_error: false,
                 });
             }
         } else if idx > 0 {
@@ -598,6 +703,7 @@ fn apply_max_lines_budget(lines: Vec<TaggedLine>, limit: usize) -> Vec<TaggedLin
                 ),
                 protected: false,
                 is_error_anchor: false,
+                is_primary_error: false,
             });
         }
         result.push(lines[idx].clone());
@@ -614,11 +720,39 @@ fn apply_max_lines_budget(lines: Vec<TaggedLine>, limit: usize) -> Vec<TaggedLin
                 ),
                 protected: false,
                 is_error_anchor: false,
+                is_primary_error: false,
             });
         }
     }
 
+    debug_assert!(result.len() <= limit);
     result
+}
+
+fn emit_small_limit_single_line(
+    lines: &[TaggedLine],
+    total: usize,
+    limit: usize,
+    best_idx: usize,
+) -> Vec<TaggedLine> {
+    if limit <= 1 {
+        return vec![lines[best_idx].clone()];
+    }
+    let omitted = total - 1;
+    let marker = TaggedLine {
+        text: format!(
+            "... [{omitted} {} omitted by max-lines budget]",
+            if omitted == 1 { "line" } else { "lines" }
+        ),
+        protected: false,
+        is_error_anchor: false,
+        is_primary_error: false,
+    };
+    if best_idx >= total - 1 - best_idx {
+        vec![marker, lines[best_idx].clone()]
+    } else {
+        vec![lines[best_idx].clone(), marker]
+    }
 }
 
 /// Produces a structural template key by normalizing timestamps, UUIDs, hex values, IPs, and numbers.
@@ -870,5 +1004,151 @@ ZeroDivisionError: division by zero
             2
         );
         assert!(res.text.contains("repeated noisy line omitted"));
+    }
+
+    #[test]
+    fn max_lines_strictly_honors_budget_and_preserves_root_cause_error() {
+        let mut lines = vec!["ERROR: root cause failure at startup".to_string()];
+        for i in 1..=34 {
+            if i % 5 == 0 && i <= 25 {
+                lines.push(format!("ERROR: cascade failure #{i}"));
+            } else {
+                lines.push(format!("INFO routine background step {i} completed"));
+            }
+        }
+        let input = format!("{}\n", lines.join("\n"));
+
+        for limit in 1..=12 {
+            let cfg = ScrubConfig {
+                fuzzy_dedup: false,
+                max_lines: Some(limit),
+                context_before: 1,
+                context_after: 1,
+                ..ScrubConfig::default()
+            };
+            let res = deduplicate_lines(&input, &cfg);
+            let out_count = res.text.lines().count();
+            assert!(
+                out_count <= limit,
+                "max_lines={limit} violated: got {out_count} lines:\n{}",
+                res.text
+            );
+            assert!(
+                res.text.contains("ERROR: root cause failure at startup"),
+                "root-cause error dropped at max_lines={limit}:\n{}",
+                res.text
+            );
+            if limit >= 4 {
+                assert!(
+                    res.text.contains("ERROR: cascade failure #25"),
+                    "latest cascade error dropped at max_lines={limit}:\n{}",
+                    res.text
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn classifies_go_java_assertions_and_ignores_benign_no_error_prose() {
+        assert_eq!(
+            classify_line("INFO 1: No error found in module_1"),
+            LineKind::Normal
+        );
+        assert_eq!(
+            classify_line("2026-12-28 INFO check completed with 0 errors"),
+            LineKind::Normal
+        );
+        assert_eq!(classify_line("goroutine 1 [running]:"), LineKind::Error);
+        assert_eq!(
+            classify_line("main.go:42:5: undefined: runWorker"),
+            LineKind::Error
+        );
+        assert_eq!(
+            classify_line("\t/workspace/cmd/server/main.go:42 +0x1a"),
+            LineKind::ErrorContinuation
+        );
+        assert_eq!(
+            classify_line("Exception in thread \"main\" java.lang.IllegalStateException: closed"),
+            LineKind::Error
+        );
+        assert_eq!(
+            classify_line("java.io.IOException: Broken pipe"),
+            LineKind::Error
+        );
+        assert_eq!(
+            classify_line("assertion failed: count > 0"),
+            LineKind::Error
+        );
+
+        // Verify fuzzy dedup collapses repeated benign "No error found" and lowercase "error handler" lines.
+        let mut benign = String::new();
+        for i in 1..=8 {
+            use std::fmt::Write as _;
+            let _ = writeln!(benign, "INFO {i}: No error found in module={i}");
+        }
+        let res = deduplicate_lines(&benign, &ScrubConfig::default());
+        assert!(
+            res.text.contains("similar lines collapsed"),
+            "benign 'No error' prose prevented fuzzy deduplication:\n{}",
+            res.text
+        );
+
+        let mut handler_lines = String::new();
+        for i in 1..=8 {
+            use std::fmt::Write as _;
+            let _ = writeln!(
+                handler_lines,
+                "INFO {i}: initialized error handler for module={i}"
+            );
+        }
+        let handler_res = deduplicate_lines(&handler_lines, &ScrubConfig::default());
+        assert!(
+            handler_res.text.contains("similar lines collapsed"),
+            "lowercase 'error handler' prose leaked (?i) flag and blocked fuzzy dedup:\n{}",
+            handler_res.text
+        );
+
+        // Real failures mentioning "0 errors" or "no error" must still be classified as LineKind::Error.
+        assert_eq!(
+            classify_line("AssertionError: expected 0 errors, got 5"),
+            LineKind::Error
+        );
+        assert_eq!(
+            classify_line("panic: expected no error, got EOF"),
+            LineKind::Error
+        );
+    }
+
+    #[test]
+    fn max_lines_two_preserves_strictly_interior_root_cause_error() {
+        let input = "\
+INFO starting
+INFO loading
+ERROR: root cause failure
+INFO shutting down
+INFO bye
+";
+        for (ctx_before, ctx_after) in [(0usize, 0usize), (5, 10)] {
+            for limit in [1usize, 2, 3] {
+                let cfg = ScrubConfig {
+                    fuzzy_dedup: false,
+                    max_lines: Some(limit),
+                    context_before: ctx_before,
+                    context_after: ctx_after,
+                    ..ScrubConfig::default()
+                };
+                let res = deduplicate_lines(input, &cfg);
+                assert!(
+                    res.text.lines().count() <= limit,
+                    "limit={limit} (ctx {ctx_before}/{ctx_after}) exceeded:\n{}",
+                    res.text
+                );
+                assert!(
+                    res.text.contains("ERROR: root cause failure"),
+                    "interior root-cause error dropped at limit={limit} (ctx {ctx_before}/{ctx_after}):\n{}",
+                    res.text
+                );
+            }
+        }
     }
 }

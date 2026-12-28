@@ -9,6 +9,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 /// Cross-platform coding-agent log compressor and secret redactor.
 #[derive(Debug, Parser)]
@@ -46,9 +48,21 @@ pub enum Commands {
     Mcp(McpArgs),
 }
 
-/// Arguments for `agentscrub exec -- <COMMAND> [ARGS...]`.
+/// Arguments for `agentscrub exec [OPTIONS] -- <COMMAND> [ARGS...]`.
 #[derive(Debug, Args)]
 pub struct ExecArgs {
+    /// Redirect child stdin from `/dev/null` (`NUL` on Windows) instead of inheriting stdin.
+    #[arg(long)]
+    pub stdin_null: bool,
+
+    /// Maximum execution time in milliseconds before terminating the child process.
+    #[arg(long, value_name = "MS")]
+    pub timeout_ms: Option<u64>,
+
+    /// Maximum combined stdout/stderr bytes captured before terminating the child process.
+    #[arg(long, value_name = "BYTES")]
+    pub max_output_bytes: Option<usize>,
+
     /// Command and arguments to run (place after `--`).
     #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
     pub command: Vec<String>,
@@ -73,6 +87,15 @@ pub struct McpArgs {
     /// Enable the opt-in `run_and_scrub` MCP tool for executing commands.
     #[arg(long)]
     pub allow_exec: bool,
+
+    /// Allowed workspace root directory for `scrub_file` and `run_and_scrub` `cwd`
+    /// (repeatable; defaults to the current working directory when omitted).
+    #[arg(long = "allow-root", value_name = "DIR")]
+    pub allow_roots: Vec<PathBuf>,
+
+    /// Disable workspace root path restriction for `scrub_file` and `run_and_scrub` `cwd`.
+    #[arg(long)]
+    pub allow_any_root: bool,
 }
 
 /// CLI preset selector.
@@ -202,7 +225,7 @@ pub struct ScrubArgs {
     #[arg(long, value_name = "N", global = true)]
     pub max_lines: Option<usize>,
 
-    /// Shannon entropy threshold (bits/char) for high-entropy token detection (2.0..=6.5).
+    /// Shannon entropy threshold (bits/char) for high-entropy token detection (2.0..=6.0).
     #[arg(long, value_name = "BITS", global = true)]
     pub entropy_threshold: Option<f64>,
 
@@ -312,9 +335,25 @@ fn execute(cli: Cli) -> Result<ExitCode, ScrubError> {
             Ok(ExitCode::SUCCESS)
         }
         Some(Commands::Exec(exec_args)) => {
+            if exec_args.timeout_ms == Some(0) {
+                return Err(ScrubError::InvalidConfig(
+                    "timeout_ms must be at least 1 when specified".to_string(),
+                ));
+            }
+            if exec_args.max_output_bytes == Some(0) {
+                return Err(ScrubError::InvalidConfig(
+                    "max_output_bytes must be at least 1 when specified".to_string(),
+                ));
+            }
             let program = &exec_args.command[0];
             let args = &exec_args.command[1..];
-            let (child_code, raw_output) = run_command_merged(program, args, None)?;
+            let run_opts = CommandRunOptions {
+                cwd: None,
+                inherit_stdin: !exec_args.stdin_null,
+                timeout: exec_args.timeout_ms.map(Duration::from_millis),
+                max_output_bytes: exec_args.max_output_bytes,
+            };
+            let (child_code, raw_output) = run_command_merged(program, args, run_opts)?;
             let scrubber = Scrubber::new(config)?;
             let result = scrubber.scrub(&raw_output);
             emit_result(&result, &cli.scrub)?;
@@ -362,9 +401,27 @@ fn execute(cli: Cli) -> Result<ExitCode, ScrubError> {
         }
         #[cfg(feature = "mcp")]
         Some(Commands::Mcp(mcp_args)) => {
+            let mut allowed_roots = Vec::with_capacity(mcp_args.allow_roots.len());
+            for root in &mcp_args.allow_roots {
+                let canonical = fs::canonicalize(root).map_err(|e| {
+                    ScrubError::InvalidConfig(format!(
+                        "invalid `--allow-root` directory `{}`: {e}",
+                        root.display()
+                    ))
+                })?;
+                if !canonical.is_dir() {
+                    return Err(ScrubError::InvalidConfig(format!(
+                        "`--allow-root` path `{}` is not a directory",
+                        root.display()
+                    )));
+                }
+                allowed_roots.push(canonical);
+            }
             let server = crate::mcp::McpServer::new(crate::mcp::McpServerConfig {
                 base_config: config,
                 allow_exec: mcp_args.allow_exec,
+                allowed_roots,
+                allow_any_root: mcp_args.allow_any_root,
             });
             server.serve_stdio()?;
             Ok(ExitCode::SUCCESS)
@@ -476,7 +533,15 @@ fn read_stdin_lossy() -> Result<String, ScrubError> {
     Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
-fn read_stream_chunks<R: Read>(mut reader: R, tx: &mpsc::Sender<Vec<u8>>) -> io::Result<()> {
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CommandRunOptions<'a> {
+    pub cwd: Option<&'a Path>,
+    pub inherit_stdin: bool,
+    pub timeout: Option<Duration>,
+    pub max_output_bytes: Option<usize>,
+}
+
+fn read_stream_chunks<R: Read>(mut reader: R, tx: &mpsc::SyncSender<Vec<u8>>) -> io::Result<()> {
     let mut buf = [0u8; 8192];
     loop {
         match reader.read(&mut buf) {
@@ -492,55 +557,136 @@ fn read_stream_chunks<R: Read>(mut reader: R, tx: &mpsc::Sender<Vec<u8>>) -> io:
     }
 }
 
+fn join_reader_on_abort(handle: Option<JoinHandle<io::Result<()>>>) {
+    let Some(h) = handle else {
+        return;
+    };
+    for _ in 0..10 {
+        if h.is_finished() {
+            let _ = h.join();
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
 pub(crate) fn run_command_merged(
     program: &str,
     args: &[String],
-    cwd: Option<&str>,
+    options: CommandRunOptions<'_>,
 ) -> io::Result<(i32, String)> {
     let mut cmd = Command::new(program);
     cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
-    if let Some(dir) = cwd {
+    if !options.inherit_stdin {
+        cmd.stdin(Stdio::null());
+    }
+    if let Some(dir) = options.cwd {
         cmd.current_dir(dir);
     }
     let mut child = cmd.spawn()?;
 
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
-    let mut combined = Vec::new();
 
-    let read_result: io::Result<()> = std::thread::scope(|scope| {
-        let (tx, rx) = mpsc::channel::<Vec<u8>>();
+    let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(32);
 
-        let out_handle = stdout.map(|out| {
-            let tx_out = tx.clone();
-            scope.spawn(move || read_stream_chunks(out, &tx_out))
-        });
-
-        let err_handle = stderr.map(|err| {
-            let tx_err = tx.clone();
-            scope.spawn(move || read_stream_chunks(err, &tx_err))
-        });
-
-        drop(tx);
-        for chunk in rx {
-            combined.extend_from_slice(&chunk);
-        }
-
-        if let Some(handle) = out_handle {
-            handle.join().map_err(|_| {
-                io::Error::other("stdout reader thread panicked while capturing command output")
-            })??;
-        }
-        if let Some(handle) = err_handle {
-            handle.join().map_err(|_| {
-                io::Error::other("stderr reader thread panicked while capturing command output")
-            })??;
-        }
-        Ok(())
+    let out_handle = stdout.map(|out| {
+        let tx_out = tx.clone();
+        std::thread::spawn(move || read_stream_chunks(out, &tx_out))
     });
 
-    let status = child.wait()?;
-    read_result?;
+    let err_handle = stderr.map(|err| {
+        let tx_err = tx.clone();
+        std::thread::spawn(move || read_stream_chunks(err, &tx_err))
+    });
+
+    drop(tx);
+
+    let started = Instant::now();
+    let mut combined = Vec::new();
+    let mut abort_err: Option<io::Error> = None;
+
+    loop {
+        let next_chunk = if let Some(timeout) = options.timeout {
+            let elapsed = started.elapsed();
+            if elapsed >= timeout {
+                abort_err = Some(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("command timed out after {} ms", timeout.as_millis()),
+                ));
+                break;
+            }
+            match rx.recv_timeout(timeout.saturating_sub(elapsed)) {
+                Ok(chunk) => Some(chunk),
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    abort_err = Some(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        format!("command timed out after {} ms", timeout.as_millis()),
+                    ));
+                    break;
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => None,
+            }
+        } else {
+            rx.recv().ok()
+        };
+
+        let Some(chunk) = next_chunk else {
+            break;
+        };
+
+        if let Some(max_bytes) = options.max_output_bytes {
+            if combined.len().saturating_add(chunk.len()) > max_bytes {
+                abort_err = Some(io::Error::other(format!(
+                    "command output exceeded maximum limit of {max_bytes} bytes"
+                )));
+                break;
+            }
+        }
+        combined.extend_from_slice(&chunk);
+    }
+
+    if let Some(err) = abort_err {
+        drop(rx);
+        let _ = child.kill();
+        let _ = child.wait();
+        join_reader_on_abort(out_handle);
+        join_reader_on_abort(err_handle);
+        return Err(err);
+    }
+
+    drop(rx);
+
+    if let Some(handle) = out_handle {
+        handle.join().map_err(|_| {
+            io::Error::other("stdout reader thread panicked while capturing command output")
+        })??;
+    }
+    if let Some(handle) = err_handle {
+        handle.join().map_err(|_| {
+            io::Error::other("stderr reader thread panicked while capturing command output")
+        })??;
+    }
+
+    let status = if let Some(timeout) = options.timeout {
+        loop {
+            if let Some(st) = child.try_wait()? {
+                break st;
+            }
+            if started.elapsed() >= timeout {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("command timed out after {} ms", timeout.as_millis()),
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    } else {
+        child.wait()?
+    };
+
     let code = status.code().unwrap_or(1);
     Ok((code, String::from_utf8_lossy(&combined).into_owned()))
 }
@@ -577,7 +723,7 @@ mod tests {
                 Ok(b"world".to_vec()),
             ]),
         };
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = mpsc::sync_channel(8);
         read_stream_chunks(reader, &tx).expect("EINTR should be retried");
         drop(tx);
         let collected: Vec<u8> = rx.into_iter().flatten().collect();
@@ -595,7 +741,7 @@ mod tests {
                 )),
             ]),
         };
-        let (tx, _rx) = mpsc::channel();
+        let (tx, _rx) = mpsc::sync_channel(8);
         let err = read_stream_chunks(reader, &tx).expect_err("non-EINTR read error must propagate");
         assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
     }
@@ -619,5 +765,56 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().contains("agentscrub-tmp"))
             .collect();
         assert!(leftover.is_empty(), "temp file leaked: {leftover:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_command_merged_enforces_null_stdin_timeout_and_output_cap() {
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        // 1. Null stdin returns EOF immediately for `head -n 1`
+        let (code, out) = run_command_merged(
+            "head",
+            &["-n".to_string(), "1".to_string()],
+            CommandRunOptions {
+                cwd: Some(dir.path()),
+                inherit_stdin: false,
+                timeout: Some(Duration::from_secs(2)),
+                max_output_bytes: Some(4096),
+            },
+        )
+        .expect("head with null stdin");
+        assert_eq!(code, 0);
+        assert_eq!(out, "");
+
+        // 2. Timeout terminates hung command
+        let timeout_err = run_command_merged(
+            "sleep",
+            &["10".to_string()],
+            CommandRunOptions {
+                cwd: None,
+                inherit_stdin: false,
+                timeout: Some(Duration::from_millis(80)),
+                max_output_bytes: Some(4096),
+            },
+        )
+        .expect_err("sleep must time out");
+        assert_eq!(timeout_err.kind(), io::ErrorKind::TimedOut);
+
+        // 3. Output byte cap terminates runaway output flood
+        let overflow_err = run_command_merged(
+            "yes",
+            &["flood_line_payload".to_string()],
+            CommandRunOptions {
+                cwd: None,
+                inherit_stdin: false,
+                timeout: Some(Duration::from_secs(5)),
+                max_output_bytes: Some(1024),
+            },
+        )
+        .expect_err("yes must trigger max_output_bytes");
+        assert!(overflow_err
+            .to_string()
+            .contains("exceeded maximum limit of 1024 bytes"));
     }
 }

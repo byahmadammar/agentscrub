@@ -7,6 +7,7 @@
 //! while never touching error or diagnostic lines.
 
 use regex::Regex;
+use std::collections::HashMap;
 use std::sync::LazyLock;
 
 /// Output of the progress-bar and spinner collapsing stage.
@@ -19,7 +20,7 @@ pub struct ProgressOutput {
 }
 
 /// Logical key identifying a progress stream (e.g., a specific download, layer, or spinner task).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct ProgressSignature {
     kind: &'static str,
     key: String,
@@ -58,13 +59,6 @@ static DOCKER_LAYER_RE: LazyLock<Regex> = LazyLock::new(|| {
     .expect("valid docker layer regex")
 });
 
-static VOLATILE_NUM_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"\d+(?:\.\d+)?(?:\s*(?:%|ms|us|µs|ns|s|m|h|[KMGT]?i?B(?:/s)?))?|\(\d+/\d+\)|\[\d+/\d+\]",
-    )
-    .expect("valid volatile num regex")
-});
-
 /// Collapses newline-delimited progress bars and spinner updates.
 pub fn collapse_progress_lines(input: &str) -> ProgressOutput {
     if input.is_empty() {
@@ -87,23 +81,36 @@ pub fn collapse_progress_lines(input: &str) -> ProgressOutput {
     let mut output: Vec<String> = Vec::with_capacity(after_ascii.len());
     let mut collapsed = ascii_collapsed;
 
-    // Active contiguous progress block: Vec<(signature, latest_line, frame_count)>
-    let mut active_block: Vec<(ProgressSignature, String, usize)> = Vec::new();
+    // Active contiguous progress block: Vec<(latest_line, frame_count)> + O(1) signature index.
+    let mut active_block: Vec<(String, usize)> = Vec::new();
+    let mut active_index: HashMap<ProgressSignature, usize> = HashMap::new();
 
     for line in after_ascii {
         if let Some(sig) = classify_progress_line(&line) {
-            if let Some(entry) = active_block.iter_mut().find(|(s, _, _)| *s == sig) {
-                entry.1 = line;
-                entry.2 += 1;
+            if let Some(&idx) = active_index.get(&sig) {
+                active_block[idx].0 = line;
+                active_block[idx].1 += 1;
             } else {
-                active_block.push((sig, line, 1));
+                let idx = active_block.len();
+                active_index.insert(sig, idx);
+                active_block.push((line, 1));
             }
         } else {
-            flush_progress_block(&mut active_block, &mut output, &mut collapsed);
+            flush_progress_block(
+                &mut active_block,
+                &mut active_index,
+                &mut output,
+                &mut collapsed,
+            );
             output.push(line);
         }
     }
-    flush_progress_block(&mut active_block, &mut output, &mut collapsed);
+    flush_progress_block(
+        &mut active_block,
+        &mut active_index,
+        &mut output,
+        &mut collapsed,
+    );
 
     let mut text = output.join("\n");
     if trailing_newline && (!text.is_empty() || input == "\n") {
@@ -117,11 +124,13 @@ pub fn collapse_progress_lines(input: &str) -> ProgressOutput {
 }
 
 fn flush_progress_block(
-    block: &mut Vec<(ProgressSignature, String, usize)>,
+    block: &mut Vec<(String, usize)>,
+    index: &mut HashMap<ProgressSignature, usize>,
     output: &mut Vec<String>,
     collapsed: &mut usize,
 ) {
-    for (_, latest_line, count) in block.drain(..) {
+    index.clear();
+    for (latest_line, count) in block.drain(..) {
         if count > 1 {
             *collapsed += count - 1;
         }
@@ -280,12 +289,138 @@ fn is_protected_error_line(line: &str) -> bool {
 }
 
 fn normalize_progress_key(text: &str) -> String {
-    let stripped = VOLATILE_NUM_RE.replace_all(text, "#");
-    stripped
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_lowercase()
+    let tokens: Vec<&str> = text.split_whitespace().collect();
+    let mut normalized: Vec<String> = Vec::with_capacity(tokens.len());
+    let mut idx = 0usize;
+
+    while idx < tokens.len() {
+        let raw_tok = tokens[idx];
+        let (lead, core, trail) = split_affix_punct(raw_tok);
+
+        if is_volatile_progress_metric(core) {
+            normalized.push(format!("{lead}#{trail}"));
+            idx += 1;
+            continue;
+        }
+
+        if is_pure_decimal(core) && trail.is_empty() && idx + 1 < tokens.len() {
+            let (next_lead, next_core, next_trail) = split_affix_punct(tokens[idx + 1]);
+            if next_lead.is_empty() && is_progress_unit(next_core) {
+                normalized.push(format!("{lead}#{next_trail}"));
+                idx += 2;
+                continue;
+            }
+        }
+
+        normalized.push(raw_tok.to_lowercase());
+        idx += 1;
+    }
+
+    normalized.join(" ")
+}
+
+fn split_affix_punct(token: &str) -> (&str, &str, &str) {
+    let bytes = token.as_bytes();
+    let mut start = 0usize;
+    while start < bytes.len() && matches!(bytes[start], b'(' | b'[') {
+        start += 1;
+    }
+    let mut end = bytes.len();
+    while end > start && matches!(bytes[end - 1], b')' | b']' | b',' | b';' | b':') {
+        end -= 1;
+    }
+    (&token[..start], &token[start..end], &token[end..])
+}
+
+fn is_volatile_progress_metric(core: &str) -> bool {
+    if core.is_empty() {
+        return false;
+    }
+    if let Some((lhs, rhs)) = core.split_once('/') {
+        return is_number_or_unit_number(lhs) && is_number_or_unit_number(rhs);
+    }
+    is_number_with_unit(core)
+}
+
+fn is_number_or_unit_number(s: &str) -> bool {
+    is_pure_decimal(s) || is_number_with_unit(s)
+}
+
+fn is_pure_decimal(s: &str) -> bool {
+    if s.is_empty() {
+        return false;
+    }
+    let mut saw_digit = false;
+    let mut saw_dot = false;
+    for b in s.bytes() {
+        if b.is_ascii_digit() {
+            saw_digit = true;
+        } else if b == b'.' && !saw_dot && saw_digit {
+            saw_dot = true;
+        } else {
+            return false;
+        }
+    }
+    saw_digit && !s.ends_with('.')
+}
+
+fn is_number_with_unit(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let mut idx = 0usize;
+    let mut saw_digit = false;
+    let mut saw_dot = false;
+    while idx < bytes.len() {
+        let b = bytes[idx];
+        if b.is_ascii_digit() {
+            saw_digit = true;
+            idx += 1;
+        } else if b == b'.' && !saw_dot && saw_digit {
+            saw_dot = true;
+            idx += 1;
+        } else {
+            break;
+        }
+    }
+    if !saw_digit || idx == 0 || bytes[idx - 1] == b'.' || idx >= bytes.len() {
+        return false;
+    }
+    is_progress_unit(&s[idx..])
+}
+
+fn is_progress_unit(unit: &str) -> bool {
+    if unit == "%" || unit == "µs" || unit == "μs" {
+        return true;
+    }
+    matches!(
+        unit.to_ascii_lowercase().as_str(),
+        "ns" | "us"
+            | "ms"
+            | "s"
+            | "sec"
+            | "secs"
+            | "m"
+            | "min"
+            | "mins"
+            | "h"
+            | "b"
+            | "kb"
+            | "mb"
+            | "gb"
+            | "tb"
+            | "kib"
+            | "mib"
+            | "gib"
+            | "tib"
+            | "b/s"
+            | "kb/s"
+            | "mb/s"
+            | "gb/s"
+            | "tb/s"
+            | "kib/s"
+            | "mib/s"
+            | "gib/s"
+            | "tib/s"
+    )
 }
 
 #[cfg(test)]
@@ -376,5 +511,25 @@ Downloading [=====>    ] 50%
 ";
         let res = collapse_progress_lines(input);
         assert!(res.text.contains("ERROR: Downloading"));
+    }
+
+    #[test]
+    fn preserves_distinct_numbered_artifacts_while_collapsing_same_artifact_frames() {
+        let input = "\
+file_1.bin [==>  ]  50%
+file_1.bin [====] 100%
+file_2.bin [====] 100%
+file_3.bin [====] 100%
+";
+        let res = collapse_progress_lines(input);
+        assert_eq!(
+            res.text,
+            "\
+file_1.bin [====] 100%
+file_2.bin [====] 100%
+file_3.bin [====] 100%
+"
+        );
+        assert_eq!(res.progress_lines_collapsed, 1);
     }
 }
