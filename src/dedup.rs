@@ -11,6 +11,7 @@
 
 use crate::config::ScrubConfig;
 use regex::Regex;
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
@@ -40,7 +41,7 @@ pub enum LineKind {
     Normal,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 struct TaggedLine {
     text: String,
     protected: bool,
@@ -227,16 +228,16 @@ pub fn deduplicate_lines(input: &str, config: &ScrubConfig) -> DedupOutput {
 
     if config.deduplicate {
         // 3. Exact consecutive duplicate collapsing (preserving short protected runs, capping crash loops).
-        lines = collapse_exact_consecutive(&lines);
+        lines = collapse_exact_consecutive(lines);
 
         // 4. Multi-line repeating cycle collapsing (2..=4 line non-protected blocks).
         if config.collapse_cycles {
-            lines = collapse_repeating_cycles(&lines);
+            lines = collapse_repeating_cycles(lines);
         }
 
         // 5. Fuzzy / structural template consecutive collapsing on non-protected lines.
         if config.fuzzy_dedup {
-            lines = collapse_fuzzy_consecutive(&lines, config.fuzzy_min_run);
+            lines = collapse_fuzzy_consecutive(lines, config.fuzzy_min_run);
         }
 
         // 6. Global frequency cap for scattered repeated non-protected lines.
@@ -286,7 +287,7 @@ fn collapse_blank_runs(lines: Vec<TaggedLine>) -> Vec<TaggedLine> {
     out
 }
 
-fn collapse_exact_consecutive(lines: &[TaggedLine]) -> Vec<TaggedLine> {
+fn collapse_exact_consecutive(mut lines: Vec<TaggedLine>) -> Vec<TaggedLine> {
     let mut out = Vec::with_capacity(lines.len());
     let mut i = 0usize;
 
@@ -302,26 +303,34 @@ fn collapse_exact_consecutive(lines: &[TaggedLine]) -> Vec<TaggedLine> {
         let is_blank = lines[i].text.trim().is_empty();
 
         if is_blank || run_len == 1 {
-            out.push(lines[i].clone());
+            out.push(std::mem::take(&mut lines[i]));
         } else if lines[i].protected {
             // Preserve short protected repeats verbatim; cap runaway identical recursion/crash loops.
             if run_len <= 6 {
-                out.extend_from_slice(&lines[i..end]);
+                for slot in &mut lines[i..end] {
+                    out.push(std::mem::take(slot));
+                }
             } else {
-                out.extend_from_slice(&lines[i..i + 3]);
+                for slot in &mut lines[i..i + 3] {
+                    out.push(std::mem::take(slot));
+                }
                 let omitted = run_len - 6;
                 out.push(TaggedLine {
                     text: format!("  ... [{omitted} identical lines omitted]"),
                     protected: true,
                     is_error_anchor: false,
                 });
-                out.extend_from_slice(&lines[end - 3..end]);
+                for slot in &mut lines[end - 3..end] {
+                    out.push(std::mem::take(slot));
+                }
             }
         } else if run_len == 2 && lines[i].text.len() < 36 {
             // Keep 2 short identical lines verbatim because a marker wouldn't save tokens.
-            out.extend_from_slice(&lines[i..end]);
+            for slot in &mut lines[i..end] {
+                out.push(std::mem::take(slot));
+            }
         } else {
-            out.push(lines[i].clone());
+            out.push(std::mem::take(&mut lines[i]));
             let extra = run_len - 1;
             out.push(TaggedLine {
                 text: format!("  ... [repeated {extra} more {}]", plural_time(extra)),
@@ -336,13 +345,13 @@ fn collapse_exact_consecutive(lines: &[TaggedLine]) -> Vec<TaggedLine> {
     out
 }
 
-fn collapse_repeating_cycles(lines: &[TaggedLine]) -> Vec<TaggedLine> {
+fn collapse_repeating_cycles(mut lines: Vec<TaggedLine>) -> Vec<TaggedLine> {
     let mut out = Vec::with_capacity(lines.len());
     let mut i = 0usize;
 
     while i < lines.len() {
         if lines[i].protected {
-            out.push(lines[i].clone());
+            out.push(std::mem::take(&mut lines[i]));
             i += 1;
             continue;
         }
@@ -379,7 +388,9 @@ fn collapse_repeating_cycles(lines: &[TaggedLine]) -> Vec<TaggedLine> {
         }
 
         if let Some((period, reps)) = matched_cycle {
-            out.extend_from_slice(&lines[i..i + period]);
+            for slot in &mut lines[i..i + period] {
+                out.push(std::mem::take(slot));
+            }
             let extra = reps - 1;
             out.push(TaggedLine {
                 text: format!(
@@ -391,7 +402,7 @@ fn collapse_repeating_cycles(lines: &[TaggedLine]) -> Vec<TaggedLine> {
             });
             i += period * reps;
         } else {
-            out.push(lines[i].clone());
+            out.push(std::mem::take(&mut lines[i]));
             i += 1;
         }
     }
@@ -399,7 +410,7 @@ fn collapse_repeating_cycles(lines: &[TaggedLine]) -> Vec<TaggedLine> {
     out
 }
 
-fn collapse_fuzzy_consecutive(lines: &[TaggedLine], min_run: usize) -> Vec<TaggedLine> {
+fn collapse_fuzzy_consecutive(mut lines: Vec<TaggedLine>, min_run: usize) -> Vec<TaggedLine> {
     let templates: Vec<Option<String>> = lines
         .iter()
         .map(|l| {
@@ -422,7 +433,7 @@ fn collapse_fuzzy_consecutive(lines: &[TaggedLine], min_run: usize) -> Vec<Tagge
             }
             let run_len = end - i;
             if run_len >= min_run {
-                out.push(lines[i].clone());
+                out.push(std::mem::take(&mut lines[i]));
                 if run_len == 2 {
                     out.push(TaggedLine {
                         text: "  ... [1 similar line collapsed]".to_string(),
@@ -439,14 +450,14 @@ fn collapse_fuzzy_consecutive(lines: &[TaggedLine], min_run: usize) -> Vec<Tagge
                         protected: false,
                         is_error_anchor: false,
                     });
-                    out.push(lines[end - 1].clone());
+                    out.push(std::mem::take(&mut lines[end - 1]));
                 }
                 i = end;
                 continue;
             }
         }
 
-        out.push(lines[i].clone());
+        out.push(std::mem::take(&mut lines[i]));
         i += 1;
     }
 
@@ -613,30 +624,74 @@ fn apply_max_lines_budget(lines: Vec<TaggedLine>, limit: usize) -> Vec<TaggedLin
 /// Produces a structural template key by normalizing timestamps, UUIDs, hex values, IPs, and numbers.
 /// Returns `None` if too little static structure remains to safely deduplicate.
 fn structural_template(line: &str) -> Option<String> {
-    let s = ISO_TS_RE.replace_all(line.trim(), "<TS>");
-    let s = TIME_RE.replace_all(&s, "<TIME>");
-    let s = UUID_RE.replace_all(&s, "<UUID>");
-    let s = IPV4_RE.replace_all(&s, "<IP>");
-    let s = HEX_RE.replace_all(&s, "<HEX>");
-    let s = NUM_UNIT_RE.replace_all(&s, "<N>");
+    let trimmed = line.trim();
+    let bytes = trimmed.as_bytes();
+    let has_digit = bytes.iter().any(u8::is_ascii_digit);
+    let mut s: Cow<'_, str> = Cow::Borrowed(trimmed);
+
+    if has_digit && bytes.contains(&b':') {
+        if bytes.contains(&b'-') {
+            if let Cow::Owned(owned) = ISO_TS_RE.replace_all(&s, "<TS>") {
+                s = Cow::Owned(owned);
+            }
+        }
+        if let Cow::Owned(owned) = TIME_RE.replace_all(&s, "<TIME>") {
+            s = Cow::Owned(owned);
+        }
+    }
+    if bytes.len() >= 36 && bytes.contains(&b'-') {
+        if let Cow::Owned(owned) = UUID_RE.replace_all(&s, "<UUID>") {
+            s = Cow::Owned(owned);
+        }
+    }
+    if has_digit && bytes.contains(&b'.') {
+        if let Cow::Owned(owned) = IPV4_RE.replace_all(&s, "<IP>") {
+            s = Cow::Owned(owned);
+        }
+    }
+    if bytes.len() >= 12 || (has_digit && bytes.contains(&b'x')) {
+        if let Cow::Owned(owned) = HEX_RE.replace_all(&s, "<HEX>") {
+            s = Cow::Owned(owned);
+        }
+    }
+    if has_digit {
+        if let Cow::Owned(owned) = NUM_UNIT_RE.replace_all(&s, "<N>") {
+            s = Cow::Owned(owned);
+        }
+    }
 
     // Ensure sufficient static alphabetic content so unrelated numeric-only lines don't collapse.
-    let static_alpha = s
-        .replace("<TS>", "")
-        .replace("<TIME>", "")
-        .replace("<UUID>", "")
-        .replace("<IP>", "")
-        .replace("<HEX>", "")
-        .replace("<N>", "")
-        .chars()
-        .filter(|c| c.is_alphabetic())
-        .count();
-
-    if static_alpha < 6 {
+    if count_static_alpha(&s) < 6 {
         return None;
     }
 
     Some(s.into_owned())
+}
+
+fn count_static_alpha(template: &str) -> usize {
+    const TAGS: &[&str] = &["<TS>", "<TIME>", "<UUID>", "<IP>", "<HEX>", "<N>"];
+    let bytes = template.as_bytes();
+    let mut i = 0usize;
+    let mut count = 0usize;
+
+    while i < bytes.len() {
+        if bytes[i] == b'<' {
+            let rest = &template[i..];
+            if let Some(tag) = TAGS.iter().find(|&&t| rest.starts_with(t)) {
+                i += tag.len();
+                continue;
+            }
+        }
+        if let Some(ch) = template[i..].chars().next() {
+            if ch.is_alphabetic() {
+                count += 1;
+            }
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    count
 }
 
 fn is_marker_line(line: &str) -> bool {

@@ -65,10 +65,16 @@ struct BuiltinRule {
 
 static BUILTIN_RULES: LazyLock<Vec<BuiltinRule>> = LazyLock::new(|| {
     let defs: &[(&str, &str, Option<usize>, bool)] = &[
-        // 1. Multi-line PEM private keys (RSA, EC, DSA, OpenSSH, PGP, encrypted)
+        // 1. Multi-line PEM private keys (complete, head-truncated, or tail-truncated)
         (
             "PRIVATE_KEY",
-            r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----[\s\S]*?-----END (?:[A-Z0-9]+ )*PRIVATE KEY-----",
+            r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----(?:[\s\S]*?-----END (?:[A-Z0-9]+ )*PRIVATE KEY-----|(?:\r?\n(?:[A-Za-z0-9+/=]{16,}|Proc-Type:[^\r\n]*|DEK-Info:[^\r\n]*|[ \t]*))+)",
+            None,
+            false,
+        ),
+        (
+            "PRIVATE_KEY",
+            r"(?:[A-Za-z0-9+/=]{16,}\r?\n)+-----END (?:[A-Z0-9]+ )*PRIVATE KEY-----",
             None,
             false,
         ),
@@ -194,17 +200,17 @@ static BUILTIN_RULES: LazyLock<Vec<BuiltinRule>> = LazyLock::new(|| {
             None,
             false,
         ),
-        // 7. Database & URL embedded passwords (preserves protocol, user, and host)
+        // 7. Database & URL embedded passwords (preserves protocol, optional user, and host)
         (
             "URL_CREDENTIALS",
-            r"(?i)\b(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|amqp|amqps|https?|ftp|sftp)://[^:\s/@]+:([^\s/]{4,})@",
+            r"(?i)\b(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|amqp|amqps|https?|ftp|sftp)://[^:\s/@]*:([^\s/]{4,})@",
             Some(1),
             true,
         ),
-        // 8. HTTP Authorization headers (preserves header name and scheme)
+        // 8. HTTP Authorization headers (plain headers or JSON-formatted; preserves name and scheme)
         (
             "AUTH_HEADER",
-            r#"(?i)\bAuthorization\s*:\s*(?:Bearer|Basic|Token|ApiKey|Digest)\s+([^\s"',;]{8,})"#,
+            r#"(?i)["']?\bAuthorization["']?\s*:\s*["']?(?:Bearer|Basic|Token|ApiKey|Digest)\s+([^\s"',;}\]]{8,})"#,
             Some(1),
             true,
         ),
@@ -235,7 +241,7 @@ static GENERIC_SECRET_RULE: LazyLock<BuiltinRule> = LazyLock::new(|| {
     BuiltinRule {
     name: "GENERIC_SECRET",
     regex: Regex::new(
-        r#"(?i)(?:["']?(?:[A-Z0-9_]*?(?:API_?KEY|SECRET(?:_?KEY)?|ACCESS_?TOKEN|REFRESH_?TOKEN|AUTH_?TOKEN|PRIVATE_?KEY|CLIENT_?SECRET|PASSWORD|PASSWD|WEBHOOK_?SECRET|SIGNING_?KEY|ENCRYPTION_?KEY|BEARER_?TOKEN|DB_?PASS(?:WORD)?|TOKEN))["']?\s*(?:=|:)\s*['"]?|--(?:token|api-key|secret|password|auth-token)(?:=|\s+)['"]?)([^\s'",;}\]]{8,})"#,
+        r#"(?i)(?:["']?(?:[A-Z0-9_-]*?(?:API[_-]?KEY|SECRET(?:[_-]?KEY)?|ACCESS[_-]?TOKEN|REFRESH[_-]?TOKEN|AUTH[_-]?TOKEN|PRIVATE[_-]?KEY|CLIENT[_-]?SECRET|PASSWORD|PASSWD|WEBHOOK[_-]?SECRET|SIGNING[_-]?KEY|ENCRYPTION[_-]?KEY|BEARER[_-]?TOKEN|DB[_-]?PASS(?:WORD)?|TOKEN))["']?\s*(?:=|:)\s*['"]?|--(?:token|api-key|secret|password|auth-token)(?:=|\s+)['"]?)([^\s'",;}\]]{8,})"#,
     )
     .expect("valid generic secret regex"),
     secret_group: Some(1),
@@ -323,17 +329,31 @@ impl Redactor {
             };
         }
 
+        // When ANSI sequences are still present (e.g., `--preset redact-only` or `--no-ansi`),
+        // scan an ANSI-stripped view so SGR codes ending in `m` never break `\b` word boundaries
+        // or entropy tokenization, then map matched spans back onto `input` to preserve styling.
+        let stripped_with_map = if input.as_bytes().contains(&0x1B) || input.contains('\u{009B}') {
+            Some(crate::ansi::strip_ansi_with_byte_map(input))
+        } else {
+            None
+        };
+        let scan_input: &str = stripped_with_map
+            .as_ref()
+            .map_or(input, |(stripped, _)| stripped.as_str());
+
         let mut spans: Vec<SpanReplacement> = Vec::new();
 
         // Pre-record existing `[REDACTED...]` markers as protected spans so re-scrubbing is idempotent.
-        let mut occupied: Vec<(usize, usize)> = ALREADY_REDACTED_RE
-            .find_iter(input)
-            .map(|m| (m.start(), m.end()))
-            .collect();
+        let mut occupied = OccupiedSpans::default();
+        if scan_input.contains("[REDACTED") {
+            for m in ALREADY_REDACTED_RE.find_iter(scan_input) {
+                occupied.insert(m.start(), m.end());
+            }
+        }
 
         // 1. Built-in regex rules (highest specificity first).
         for rule in BUILTIN_RULES.iter() {
-            for caps in rule.regex.captures_iter(input) {
+            for caps in rule.regex.captures_iter(scan_input) {
                 let target = match rule.secret_group {
                     Some(g) => caps.get(g),
                     None => caps.get(0),
@@ -343,13 +363,13 @@ impl Redactor {
                 };
                 let secret = m.as_str();
                 if secret.is_empty()
-                    || overlaps_any(m.start(), m.end(), &occupied)
+                    || occupied.overlaps(m.start(), m.end())
                     || self.is_allowlisted(secret)
                     || (rule.skip_placeholders && is_obvious_placeholder(secret))
                 {
                     continue;
                 }
-                occupied.push((m.start(), m.end()));
+                occupied.insert(m.start(), m.end());
                 spans.push(SpanReplacement {
                     start: m.start(),
                     end: m.end(),
@@ -361,19 +381,19 @@ impl Redactor {
 
         // 2. User-provided custom regex rules (higher specificity than generic assignment fallback).
         for rule in &self.custom_rules {
-            for caps in rule.regex.captures_iter(input) {
+            for caps in rule.regex.captures_iter(scan_input) {
                 let target = caps.get(1).or_else(|| caps.get(0));
                 let Some(m) = target else {
                     continue;
                 };
                 let secret = m.as_str();
                 if secret.is_empty()
-                    || overlaps_any(m.start(), m.end(), &occupied)
+                    || occupied.overlaps(m.start(), m.end())
                     || self.is_allowlisted(secret)
                 {
                     continue;
                 }
-                occupied.push((m.start(), m.end()));
+                occupied.insert(m.start(), m.end());
                 spans.push(SpanReplacement {
                     start: m.start(),
                     end: m.end(),
@@ -386,7 +406,7 @@ impl Redactor {
         // 3. Generic secret assignment fallback (ENV, JSON, YAML, CLI flags).
         {
             let rule = &*GENERIC_SECRET_RULE;
-            for caps in rule.regex.captures_iter(input) {
+            for caps in rule.regex.captures_iter(scan_input) {
                 let target = match rule.secret_group {
                     Some(g) => caps.get(g),
                     None => caps.get(0),
@@ -396,13 +416,13 @@ impl Redactor {
                 };
                 let secret = m.as_str();
                 if secret.is_empty()
-                    || overlaps_any(m.start(), m.end(), &occupied)
+                    || occupied.overlaps(m.start(), m.end())
                     || self.is_allowlisted(secret)
                     || (rule.skip_placeholders && is_obvious_placeholder(secret))
                 {
                     continue;
                 }
-                occupied.push((m.start(), m.end()));
+                occupied.insert(m.start(), m.end());
                 spans.push(SpanReplacement {
                     start: m.start(),
                     end: m.end(),
@@ -414,7 +434,7 @@ impl Redactor {
 
         // 4. Shannon entropy scan over remaining unredacted tokens.
         if self.redact_entropy {
-            self.collect_entropy_spans(input, &mut occupied, &mut spans);
+            self.collect_entropy_spans(scan_input, &mut occupied, &mut spans);
         }
 
         if spans.is_empty() {
@@ -424,6 +444,15 @@ impl Redactor {
                 redactions_by_rule: BTreeMap::new(),
                 findings: Vec::new(),
             };
+        }
+
+        if let Some((_, ref byte_map)) = stripped_with_map {
+            for span in &mut spans {
+                if span.start < span.end && span.end <= byte_map.len() {
+                    span.start = byte_map[span.start];
+                    span.end = byte_map[span.end - 1] + 1;
+                }
+            }
         }
 
         // Sort spans by start offset for single-pass deterministic reconstruction.
@@ -487,7 +516,7 @@ impl Redactor {
     fn collect_entropy_spans(
         &self,
         input: &str,
-        occupied: &mut Vec<(usize, usize)>,
+        occupied: &mut OccupiedSpans,
         spans: &mut Vec<SpanReplacement>,
     ) {
         let mut line_offset = 0usize;
@@ -517,7 +546,7 @@ impl Redactor {
                 let abs_end = abs_start + candidate.len();
 
                 if candidate.len() < self.min_entropy_length
-                    || overlaps_any(abs_start, abs_end, occupied)
+                    || occupied.overlaps(abs_start, abs_end)
                     || self.is_allowlisted(candidate)
                     || is_non_secret_token(candidate, line_is_git_or_digest)
                 {
@@ -527,7 +556,7 @@ impl Redactor {
                 if let Some(rule_name) =
                     self.classify_high_entropy(candidate, line_is_git_or_digest)
                 {
-                    occupied.push((abs_start, abs_end));
+                    occupied.insert(abs_start, abs_end);
                     spans.push(SpanReplacement {
                         start: abs_start,
                         end: abs_end,
@@ -628,7 +657,8 @@ fn char_class_count(s: &str) -> usize {
 }
 
 fn is_token_delimiter(b: u8) -> bool {
-    b.is_ascii_whitespace()
+    b == 0x1B
+        || b.is_ascii_whitespace()
         || matches!(
             b,
             b'"' | b'\''
@@ -661,7 +691,47 @@ fn extract_rhs_candidate(token: &str) -> (usize, &str) {
             return (eq_idx + 1, rhs);
         }
     }
+    // Look for `key:VALUE` (YAML/log pairs) while avoiding URL schemes, Rust `::` paths,
+    // timestamps, and `host:port` / `file:line` pairs.
+    if !trimmed.contains("://") && !trimmed.contains("::") && !ISO_TS_RE.is_match(trimmed) {
+        if let Some(colon_idx) = trimmed.find(':') {
+            let lhs = &trimmed[..colon_idx];
+            let rhs = &trimmed[colon_idx + 1..];
+            let lhs_is_key = !lhs.is_empty()
+                && !lhs.bytes().all(|b| b.is_ascii_digit())
+                && lhs
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'));
+            if lhs_is_key && !rhs.is_empty() && !rhs.bytes().all(|b| b.is_ascii_digit()) {
+                return (colon_idx + 1, rhs);
+            }
+        }
+    }
     (0, trimmed)
+}
+
+fn looks_like_relative_file_path(token: &str) -> bool {
+    // Base64-like blobs with `+` or trailing `=` are secrets, not filesystem paths.
+    if token.contains('+') || token.ends_with('=') {
+        return false;
+    }
+    // High-entropy tokens with mixed upper/lower/digits and no common file extension are
+    // likely raw Base64 secrets containing `/` characters rather than relative paths.
+    let has_upper = token.bytes().any(|b| b.is_ascii_uppercase());
+    let has_lower = token.bytes().any(|b| b.is_ascii_lowercase());
+    let has_digit = token.bytes().any(|b| b.is_ascii_digit());
+    if token.len() >= 24 && has_upper && has_lower && has_digit && shannon_entropy(token) >= 4.5 {
+        let last_seg = token.rsplit('/').next().unwrap_or("");
+        let has_extension = last_seg.rsplit_once('.').is_some_and(|(stem, ext)| {
+            !stem.is_empty()
+                && (1..=6).contains(&ext.len())
+                && ext.bytes().all(|b| b.is_ascii_lowercase())
+        });
+        if !has_extension {
+            return false;
+        }
+    }
+    true
 }
 
 fn is_non_secret_token(token: &str, line_is_git_or_digest: bool) -> bool {
@@ -683,7 +753,7 @@ fn is_non_secret_token(token: &str, line_is_git_or_digest: bool) -> bool {
         || token.starts_with("../")
         || token.starts_with("~/")
         || token.contains('\\')
-        || token.matches('/').count() >= 2
+        || (token.matches('/').count() >= 2 && looks_like_relative_file_path(token))
     {
         return true;
     }
@@ -759,8 +829,33 @@ fn is_obvious_placeholder(value: &str) -> bool {
         || lower.starts_with("dummy_")
 }
 
-fn overlaps_any(start: usize, end: usize, occupied: &[(usize, usize)]) -> bool {
-    occupied.iter().any(|&(os, oe)| start < oe && end > os)
+/// Non-overlapping half-open byte intervals `[start, end)` supporting `O(log K)` overlap checks.
+#[derive(Default)]
+struct OccupiedSpans(BTreeMap<usize, usize>);
+
+impl OccupiedSpans {
+    fn overlaps(&self, start: usize, end: usize) -> bool {
+        if start >= end || self.0.is_empty() {
+            return false;
+        }
+        if let Some((&_prev_start, &prev_end)) = self.0.range(..=start).next_back() {
+            if prev_end > start {
+                return true;
+            }
+        }
+        if let Some((&next_start, &_next_end)) = self.0.range(start..).next() {
+            if next_start < end {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn insert(&mut self, start: usize, end: usize) {
+        if start < end {
+            self.0.insert(start, end);
+        }
+    }
 }
 
 fn normalize_rule_name(name: &str) -> String {
@@ -999,5 +1094,121 @@ hex_blob=a1b2c3d4e5f60718293a4b5c6d7e8f901a2b
         let redactor = Redactor::from_config(&cfg).expect("redactor");
         let res = redactor.redact("key=AKIAIOSFODNN7EXAMPLE\n");
         assert_eq!(res.text, "key=[REDACTED]\n");
+    }
+
+    #[test]
+    fn redacts_ansi_wrapped_secrets_while_preserving_ansi_codes() {
+        let log = "\x1b[31mghp_1234567890abcdefghijklmnopqrstuvwxyz\x1b[0m\n\
+                   OPENAI_API_KEY=\x1b[32msk-proj-AbCdEf1234567890GhIjKlMnOpQrStUvWxYz\x1b[0m\n\
+                   \x1b[33m9xK2mP7vQ4wL8nR1zB5cT3yF6hJ0dG8sA4eU\x1b[0m\n";
+        let redactor = Redactor::from_config(&ScrubConfig::default()).expect("redactor");
+        let res = redactor.redact(log);
+
+        assert!(res.text.contains("\x1b[31m[REDACTED:GITHUB_TOKEN]\x1b[0m"));
+        assert!(res
+            .text
+            .contains("OPENAI_API_KEY=\x1b[32m[REDACTED:OPENAI_KEY]\x1b[0m"));
+        assert!(res
+            .text
+            .contains("\x1b[33m[REDACTED:HIGH_ENTROPY_SECRET]\x1b[0m"));
+        assert!(!res.text.contains("ghp_123456"));
+        assert!(!res.text.contains("sk-proj-AbCd"));
+        assert!(!res.text.contains("9xK2mP7vQ4wL"));
+    }
+
+    #[test]
+    fn redacts_truncated_pem_keys_and_base64_with_slashes() {
+        let head_truncated = "\
+Loading key:
+-----BEGIN RSA PRIVATE KEY-----
+MIIEowIBAAKCAQEA7p0/example/key/material+1234567890==
+ABCDEF1234567890/abcdef/1234567890+xyz==
+";
+        let tail_truncated = "\
+MIIEowIBAAKCAQEA7p0/example/key/material+1234567890==
+ABCDEF1234567890/abcdef/1234567890+xyz==
+-----END RSA PRIVATE KEY-----
+Done.
+";
+        let base64_blob = "raw_blob=9xK2/mP7v/Q4wL8nR1zB5cT3yF6hJ0+dG8sA4eU=\n\
+                           rel_path=src/core/config.rs\n";
+
+        let redactor = Redactor::from_config(&ScrubConfig::default()).expect("redactor");
+        let res_head = redactor.redact(head_truncated);
+        assert!(res_head.text.contains("[REDACTED:PRIVATE_KEY]"));
+        assert!(!res_head.text.contains("MIIEowIBAAKCAQEA"));
+
+        let res_tail = redactor.redact(tail_truncated);
+        assert!(res_tail.text.contains("[REDACTED:PRIVATE_KEY]"));
+        assert!(!res_tail.text.contains("MIIEowIBAAKCAQEA"));
+        assert!(res_tail.text.contains("Done."));
+
+        let res_b64 = redactor.redact(base64_blob);
+        assert!(res_b64
+            .text
+            .contains("raw_blob=[REDACTED:HIGH_ENTROPY_SECRET]"));
+        assert!(res_b64.text.contains("rel_path=src/core/config.rs"));
+    }
+
+    #[test]
+    fn redacts_colon_entropy_usernameless_uri_json_auth_and_hyphenated_keys() {
+        let log = "\
+blob:9xK2mP7vQ4wL8nR1zB5cT3yF6hJ0dG8sA4eU
+cache=redis://:Synthet1cP@ss99@redis.example:6379/0
+{\"Authorization\": \"Basic dXNlcjpzeW50aGV0aWM=\"}
+X-API-Key: synthetic_header_secret_12345
+client-secret: synthetic_yaml_secret_67890
+";
+        let redactor = Redactor::from_config(&ScrubConfig::default()).expect("redactor");
+        let res = redactor.redact(log);
+
+        assert!(res.text.contains("blob:[REDACTED:HIGH_ENTROPY_SECRET]"));
+        assert!(res
+            .text
+            .contains("cache=redis://:[REDACTED:URL_CREDENTIALS]@redis.example:6379/0"));
+        assert!(res
+            .text
+            .contains("{\"Authorization\": \"Basic [REDACTED:AUTH_HEADER]\"}"));
+        assert!(res.text.contains("X-API-Key: [REDACTED:GENERIC_SECRET]"));
+        assert!(res
+            .text
+            .contains("client-secret: [REDACTED:GENERIC_SECRET]"));
+        assert!(!res.text.contains("Synthet1cP"));
+        assert!(!res.text.contains("dXNlcjpzeW50aGV0aWM="));
+        assert!(!res.text.contains("synthetic_header_secret"));
+        assert!(!res.text.contains("synthetic_yaml_secret"));
+    }
+
+    #[test]
+    fn occupied_spans_and_high_density_redaction_regression() {
+        use std::fmt::Write as _;
+
+        let mut occupied = OccupiedSpans::default();
+        occupied.insert(10, 20);
+        occupied.insert(30, 40);
+        assert!(occupied.overlaps(10, 20));
+        assert!(occupied.overlaps(5, 11));
+        assert!(occupied.overlaps(19, 25));
+        assert!(occupied.overlaps(12, 18));
+        assert!(occupied.overlaps(5, 45));
+        assert!(!occupied.overlaps(0, 10));
+        assert!(!occupied.overlaps(20, 30));
+        assert!(!occupied.overlaps(40, 50));
+
+        // High-density secret log verifies RegexSet prefilter + O(log K) overlap tracking.
+        let mut log = String::new();
+        for i in 0..500 {
+            let _ = writeln!(
+                log,
+                "line={i} key=ghp_1234567890abcdefghijklmnopqrstuvwxyz token=sk-ant-api03-AbCdEfGhIjKlMnOpQrStUvWxYz"
+            );
+        }
+        let redactor = Redactor::from_config(&ScrubConfig::default()).expect("redactor");
+        let res = redactor.redact(&log);
+        assert_eq!(res.total_redactions, 1000);
+        assert_eq!(res.redactions_by_rule.get("GITHUB_TOKEN"), Some(&500));
+        assert_eq!(res.redactions_by_rule.get("ANTHROPIC_KEY"), Some(&500));
+        assert!(!res.text.contains("ghp_"));
+        assert!(!res.text.contains("sk-ant-"));
     }
 }

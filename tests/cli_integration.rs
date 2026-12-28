@@ -217,3 +217,93 @@ fn cli_rejects_invalid_arguments_cleanly() {
     let stderr = String::from_utf8(out.stderr).expect("stderr");
     assert!(stderr.contains("entropy_threshold"));
 }
+
+#[test]
+fn cli_audit_honors_output_flag_atomically() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let in_path = dir.path().join("in.log");
+    let out_path = dir.path().join("audit.json");
+    fs::write(
+        &in_path,
+        "ok\nGITHUB_TOKEN=ghp_1234567890abcdefghijklmnopqrstuvwxyz\n",
+    )
+    .expect("write input");
+    fs::write(&out_path, "STALE_AUDIT_CONTENT").expect("write stale output");
+
+    let out = Command::new(bin_path())
+        .args([
+            "audit",
+            "--fail-on-secrets",
+            "--json",
+            "-o",
+            out_path.to_str().expect("utf8"),
+            in_path.to_str().expect("utf8"),
+        ])
+        .output()
+        .expect("run audit");
+
+    assert_eq!(out.status.code(), Some(2));
+    assert!(
+        out.stdout.is_empty(),
+        "stdout should be empty when -o is used"
+    );
+    let written = fs::read_to_string(&out_path).expect("read audit output");
+    assert!(!written.contains("ghp_1234567890"));
+    let parsed: Value = serde_json::from_str(&written).expect("valid audit json");
+    assert_eq!(parsed["total_secrets"], 1);
+    assert_eq!(parsed["findings"][0]["rule"], "GITHUB_TOKEN");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn cli_output_preserves_existing_file_when_write_fails_midway() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let in_path = dir.path().join("large.log");
+    let out_path = dir.path().join("existing.log");
+
+    // Generate > 8 KiB of unique lines so scrubbed output exceeds the 512-byte fsize limit.
+    let mut input = String::new();
+    for i in 0..300 {
+        use std::fmt::Write as _;
+        let _ = writeln!(
+            input,
+            "line-{i:04}: unique synthetic payload data 0123456789"
+        );
+    }
+    fs::write(&in_path, &input).expect("write input");
+
+    let sentinel = "ORIGINAL_SENTINEL_BYTES_".repeat(200);
+    fs::write(&out_path, &sentinel).expect("write sentinel");
+
+    // Ignore SIGXFSZ so write(2) returns EFBIG cleanly under a 512-byte file-size limit.
+    let status = Command::new("sh")
+        .args([
+            "-c",
+            "trap '' XFSZ; prlimit --fsize=512 -- \"$1\" --preset redact-only \"$2\" -o \"$3\"",
+            "sh",
+            bin_path(),
+            in_path.to_str().expect("in"),
+            out_path.to_str().expect("out"),
+        ])
+        .output()
+        .expect("run under prlimit");
+
+    assert!(
+        !status.status.success(),
+        "expected failure under RLIMIT_FSIZE"
+    );
+    let after = fs::read_to_string(&out_path).expect("read preserved output");
+    assert_eq!(
+        after, sentinel,
+        "pre-existing output file must not be truncated on failed write"
+    );
+    let leaked_temps: Vec<_> = fs::read_dir(dir.path())
+        .expect("read_dir")
+        .filter_map(Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().contains("agentscrub-tmp"))
+        .collect();
+    assert!(
+        leaked_temps.is_empty(),
+        "staging temp file must be cleaned up on write failure: {leaked_temps:?}"
+    );
+}

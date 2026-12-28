@@ -242,3 +242,143 @@ fn mcp_allow_exec_enables_run_and_scrub_tool() {
     assert!(out.contains("token=[REDACTED:GITHUB_TOKEN]"));
     assert!(!out.contains("ghp_1234567890"));
 }
+
+#[test]
+fn mcp_scrub_file_rejects_non_regular_files() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut requests = vec![json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "scrub_file",
+            "arguments": {
+                "path": dir.path().to_string_lossy(),
+                "tail_bytes": 1024
+            }
+        }
+    })];
+
+    #[cfg(unix)]
+    requests.push(json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {
+            "name": "scrub_file",
+            "arguments": {
+                "path": "/dev/zero",
+                "tail_bytes": 1024
+            }
+        }
+    }));
+
+    let responses = run_mcp_session(&[], &requests);
+    assert_eq!(responses.len(), requests.len());
+    for resp in &responses {
+        assert_eq!(resp["result"]["isError"], true);
+        let msg = resp["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(
+            msg.contains("not a regular file"),
+            "unexpected error message: {msg}"
+        );
+    }
+}
+
+#[test]
+fn mcp_preserves_operator_custom_rules_across_presets_and_blocks_redaction_bypass() {
+    let dir = tempdir().expect("tempdir");
+    let secret_file = dir.path().join("synthetic.env");
+    fs::write(
+        &secret_file,
+        "CORP_KEY=SYNTH-998877665544\nGITHUB_TOKEN=ghp_1234567890abcdefghijklmnopqrstuvwxyz\n",
+    )
+    .expect("write synthetic env");
+
+    let responses = run_mcp_session(
+        &["--custom-rule", "SYNTH_CORP=SYNTH-\\d{12}"],
+        &[
+            // Passing `preset` must NOT wipe operator-configured `--custom-rule`
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "scrub_log",
+                    "arguments": {
+                        "text": "token=SYNTH-998877665544\n",
+                        "preset": "aggressive"
+                    }
+                }
+            }),
+            // Passing undocumented `redact_secrets: false` to scrub_file must be rejected
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "scrub_file",
+                    "arguments": {
+                        "path": secret_file.to_string_lossy(),
+                        "redact_secrets": false
+                    }
+                }
+            }),
+            // Passing undocumented `redact_secrets: false` to analyze_secrets must be rejected
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "analyze_secrets",
+                    "arguments": {
+                        "text": "GITHUB_TOKEN=ghp_1234567890abcdefghijklmnopqrstuvwxyz\n",
+                        "redact_secrets": false
+                    }
+                }
+            }),
+            // scrub_file with preset still applies operator custom rule and redacts secrets
+            json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "scrub_file",
+                    "arguments": {
+                        "path": secret_file.to_string_lossy(),
+                        "preset": "redact-only"
+                    }
+                }
+            }),
+        ],
+    );
+
+    assert_eq!(responses.len(), 4);
+
+    // 1. Custom rule preserved with preset
+    let out1 = responses[0]["result"]["structuredContent"]["output"]
+        .as_str()
+        .expect("out1");
+    assert!(out1.contains("[REDACTED:SYNTH_CORP]"));
+    assert!(!out1.contains("SYNTH-998877665544"));
+
+    // 2. scrub_file rejects redact_secrets: false and does not leak file contents
+    assert_eq!(responses[1]["result"]["isError"], true);
+    assert!(!responses[1].to_string().contains("ghp_1234567890"));
+    assert!(!responses[1].to_string().contains("SYNTH-998877665544"));
+
+    // 3. analyze_secrets rejects redact_secrets: false
+    assert_eq!(responses[2]["result"]["isError"], true);
+
+    // 4. scrub_file with redact-only preset preserves custom rules and built-in redaction
+    assert_eq!(responses[3]["result"]["isError"], false);
+    let out4 = responses[3]["result"]["structuredContent"]["output"]
+        .as_str()
+        .expect("out4");
+    assert!(out4.contains("[REDACTED:SYNTH_CORP]"));
+    assert!(out4.contains("[REDACTED:GITHUB_TOKEN]"));
+    assert!(!out4.contains("SYNTH-998877665544"));
+    assert!(!out4.contains("ghp_1234567890"));
+}

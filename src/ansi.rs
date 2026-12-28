@@ -38,6 +38,45 @@ pub fn process_ansi(input: &str, strip_ansi: bool, collapse_inline_rewrites: boo
     process_with_virtual_terminal(input, strip_ansi)
 }
 
+/// Strips ANSI/C1 escape sequences while returning a byte-offset map from each byte in the
+/// stripped output back to its exact byte index in `input`.
+///
+/// Unlike [`strip_ansi_only`], this preserves all non-escape bytes verbatim (including `\r`, `\n`,
+/// and multi-byte UTF-8 sequences) so byte spans matched on the stripped view map cleanly onto
+/// valid UTF-8 character boundaries in `input`.
+pub(crate) fn strip_ansi_with_byte_map(input: &str) -> (String, Vec<usize>) {
+    let bytes = input.as_bytes();
+    let mut stripped = String::with_capacity(input.len());
+    let mut byte_map = Vec::with_capacity(input.len());
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        if bytes[i] == 0x1B {
+            if let Some((next_idx, _)) = parse_escape_sequence(bytes, i) {
+                i = next_idx;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        // 8-bit C1 CSI encoded in UTF-8 as 0xC2 0x9B (U+009B)
+        if bytes[i] == 0xC2 && i + 1 < bytes.len() && bytes[i + 1] == 0x9B {
+            let (next_idx, _) = parse_csi_body(bytes, i + 2);
+            i = next_idx;
+            continue;
+        }
+        let ch = next_char(input, i);
+        let ch_len = ch.len_utf8();
+        stripped.push(ch);
+        for offset in 0..ch_len {
+            byte_map.push(i + offset);
+        }
+        i += ch_len;
+    }
+
+    (stripped, byte_map)
+}
+
 /// Fast single-pass ANSI stripper when inline rewrite collapsing is disabled.
 fn strip_ansi_only(input: &str) -> AnsiOutput {
     let bytes = input.as_bytes();
