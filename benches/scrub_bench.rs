@@ -8,8 +8,9 @@ use agentscrub::progress::collapse_progress_lines;
 use agentscrub::redact::Redactor;
 use agentscrub::tokens::estimate_tokens;
 use agentscrub::Scrubber;
-use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
+use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
 use std::fmt::Write as _;
+use std::hint::black_box;
 
 /// Generates a realistic noisy coding-agent terminal log of at least `target_bytes`.
 fn build_realistic_log(target_bytes: usize) -> String {
