@@ -1,6 +1,6 @@
 [package]
 name = "agentscrub"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 rust-version = "1.80"
 description = "Cross-platform CLI and optional MCP stdio server that compresses and redacts noisy coding-agent terminal logs."
