@@ -6,8 +6,8 @@ AgentScrub processes untrusted terminal logs and optionally exposes a local Mode
 
 | Version | Security Support |
 | --- | --- |
-| `0.1.x` (`main`) | Supported |
-| Older snapshots | Unsupported — upgrade to the latest release or build from `main` |
+| `0.2.x` (`main`) | Supported |
+| `< 0.2.0` | Unsupported — upgrade to `v0.2.0` or newer |
 
 ## Security Boundaries & Safe Defaults
 
@@ -49,8 +49,8 @@ sha256sum -c SHA256SUMS.txt --ignore-missing
 
 Windows (PowerShell):
 ```powershell
-$expected = (Get-Content .\agentscrub-v0.1.0-x86_64-pc-windows-msvc.zip.sha256).Split(' ')[0].Trim().ToLowerInvariant()
-$actual = (Get-FileHash .\agentscrub-v0.1.0-x86_64-pc-windows-msvc.zip -Algorithm SHA256).Hash.ToLowerInvariant()
+$expected = (Get-Content .\agentscrub-v0.2.0-x86_64-pc-windows-msvc.zip.sha256).Split(' ')[0].Trim().ToLowerInvariant()
+$actual = (Get-FileHash .\agentscrub-v0.2.0-x86_64-pc-windows-msvc.zip -Algorithm SHA256).Hash.ToLowerInvariant()
 if ($actual -ne $expected) { throw "SHA-256 mismatch: $actual != $expected" }
 Write-Host "SHA-256 verified: $actual"
 ```
@@ -58,7 +58,7 @@ Write-Host "SHA-256 verified: $actual"
 ### 2. Verify SLSA Build Provenance (`gh`)
 
 ```bash
-gh attestation verify agentscrub-v0.1.0-x86_64-unknown-linux-gnu.tar.gz --repo byahmadammar/agentscrub
+gh attestation verify agentscrub-v0.2.0-x86_64-unknown-linux-gnu.tar.gz --repo byahmadammar/agentscrub
 ```
 
 ### 3. Inspect Dependency Inventory (SBOM)
