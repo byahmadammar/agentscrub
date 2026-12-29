@@ -17,7 +17,10 @@ AgentScrub processes untrusted terminal logs and optionally exposes a local Mode
   - Command execution (`run_and_scrub`) is **disabled by default** and requires the explicit `--allow-exec` CLI flag.
   - Secret redaction is **enabled by default** and cannot be disabled by MCP tool callers unless the operator explicitly starts the server with `--no-redact`.
   - Inbound JSON-RPC stdio frames and `scrub_file` reads enforce a **16 MiB** hard ceiling (`MAX_MCP_FRAME_BYTES` / `MAX_FILE_BYTES`), and `scrub_file` only reads regular files (rejecting directories, FIFOs, and device nodes).
-- **Non-Leaking Audits:** `agentscrub audit`, MCP `analyze_secrets`, and `RedactStyle::Indexed` never emit raw secret values or cryptographic hashes of secrets.
+- **Non-Leaking Audits & Error Diagnostics:** `agentscrub audit`, MCP `analyze_secrets`, CLI stderr diagnostics, MCP JSON-RPC/tool error responses, and `RedactStyle::Indexed` never emit raw secret values or cryptographic hashes of secrets.
+- **Terminal Hijack, `BiDi` Trojan-Source & Secret-Smuggling Defense:**
+  - Strips 7-bit and 8-bit C1 control sequences (`U+0080..=U+009F`, including `U+009B` CSI, `U+009D` OSC 52 clipboard hijacks, `U+0090` DCS, and `U+009F` APC), Unicode `BiDi` Trojan-Source overrides (`U+202A..=U+202E`, `U+2066..=U+2069`, `U+200E..=U+200F`, `U+061C`), and protects error/panic diagnostics from `\r`, cursor-up, erase-line, and backspace log-spoofing erasure.
+  - Detects and redacts secrets smuggled with zero-width/format characters (`U+200B..=U+200D`, `U+2060`, `U+FEFF`, `U+00AD`, `U+034F`), `BiDi` overrides, NUL bytes, ANSI/C1 splits, or OSC-8 hyperlink payloads.
 
 ## Reporting a Vulnerability
 

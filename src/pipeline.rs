@@ -148,14 +148,10 @@ impl Scrubber {
         }
     }
 
-    /// Scans `input` (after optional ANSI stripping) and reports secret metadata without leaking raw values.
+    /// Scans `input` (seeing through ANSI/C1 escapes, OSC payloads, `\r` overwrites, and `BiDi`/zero-width
+    /// smuggling) and reports secret metadata without leaking raw values.
     pub fn analyze_secrets(&self, input: &str) -> SecretAnalysis {
-        let normalized = if self.config.strip_ansi {
-            process_ansi(input, true, false).text
-        } else {
-            input.to_string()
-        };
-        let redacted = self.redactor.redact(&normalized);
+        let redacted = self.redactor.redact(input);
         SecretAnalysis {
             total_secrets: redacted.total_redactions,
             by_rule: redacted.redactions_by_rule,

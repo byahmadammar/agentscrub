@@ -31,6 +31,8 @@ const DEFAULT_EXEC_TIMEOUT_MS: u64 = 60_000;
 const MAX_EXEC_TIMEOUT_MS: u64 = 300_000;
 const DEFAULT_MAX_EXEC_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
 const MAX_EXEC_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
+const MAX_RPC_ID_BYTES: usize = 512;
+const MAX_ERROR_TEXT_CHARS: usize = 1024;
 
 /// Runtime options for the MCP stdio server.
 #[derive(Debug, Clone, Default)]
@@ -51,6 +53,7 @@ pub struct McpServerConfig {
 pub struct McpServer {
     config: McpServerConfig,
     base_scrubber: Option<Scrubber>,
+    error_redactor: Option<crate::redact::Redactor>,
     effective_roots: Option<Vec<PathBuf>>,
 }
 
@@ -58,6 +61,13 @@ impl McpServer {
     /// Creates a new [`McpServer`] with the given [`McpServerConfig`].
     pub fn new(config: McpServerConfig) -> Self {
         let base_scrubber = Scrubber::new(config.base_config.clone()).ok();
+        let error_redactor = if config.base_config.redact_secrets {
+            crate::redact::Redactor::from_config(&config.base_config)
+                .or_else(|_| crate::redact::Redactor::from_config(&ScrubConfig::default()))
+                .ok()
+        } else {
+            None
+        };
         let effective_roots = if config.allow_any_root {
             None
         } else if !config.allowed_roots.is_empty() {
@@ -80,6 +90,7 @@ impl McpServer {
         Self {
             config,
             base_scrubber,
+            error_redactor,
             effective_roots,
         }
     }
@@ -112,7 +123,7 @@ impl McpServer {
             match read_bounded_line(reader, &mut buf, max_line_bytes)? {
                 LineRead::Eof => break,
                 LineRead::Oversized => {
-                    let response = jsonrpc_error(
+                    let response = self.rpc_error(
                         &Value::Null,
                         -32600,
                         &format!(
@@ -133,7 +144,7 @@ impl McpServer {
                                 self.handle_raw_line(trimmed)
                             }
                         }
-                        Err(_) => Some(jsonrpc_error(
+                        Err(_) => Some(self.rpc_error(
                             &Value::Null,
                             -32700,
                             "Parse error: request is not valid UTF-8",
@@ -159,16 +170,12 @@ impl McpServer {
         let req: Value = match serde_json::from_str(raw) {
             Ok(v) => v,
             Err(err) => {
-                return Some(jsonrpc_error(
-                    &Value::Null,
-                    -32700,
-                    &format!("Parse error: {err}"),
-                ));
+                return Some(self.rpc_error(&Value::Null, -32700, &format!("Parse error: {err}")));
             }
         };
 
         let Some(obj) = req.as_object() else {
-            return Some(jsonrpc_error(
+            return Some(self.rpc_error(
                 &Value::Null,
                 -32600,
                 "Invalid Request: expected JSON object",
@@ -177,18 +184,18 @@ impl McpServer {
 
         let raw_id = obj.get("id");
         if let Some(id_val) = raw_id {
-            if !(id_val.is_string() || id_val.is_i64() || id_val.is_u64()) {
-                return Some(jsonrpc_error(
+            if !is_valid_rpc_id(id_val) {
+                return Some(self.rpc_error(
                     &Value::Null,
                     -32600,
-                    "Invalid Request: `id` must be a string or integer and must not be null",
+                    "Invalid Request: `id` must be a bounded non-control string or integer and must not be null",
                 ));
             }
         }
         let err_id = raw_id.unwrap_or(&Value::Null);
 
         if obj.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
-            return Some(jsonrpc_error(
+            return Some(self.rpc_error(
                 err_id,
                 -32600,
                 "Invalid Request: `jsonrpc` version must be \"2.0\"",
@@ -196,7 +203,7 @@ impl McpServer {
         }
 
         let Some(method) = obj.get("method").and_then(Value::as_str) else {
-            return Some(jsonrpc_error(
+            return Some(self.rpc_error(
                 err_id,
                 -32600,
                 "Invalid Request: missing string `method`",
@@ -205,7 +212,7 @@ impl McpServer {
 
         if let Some(p) = obj.get("params") {
             if !(p.is_object() || p.is_array() || p.is_null()) {
-                return Some(jsonrpc_error(
+                return Some(self.rpc_error(
                     err_id,
                     -32600,
                     "Invalid Request: `params` must be an object or array",
@@ -226,8 +233,26 @@ impl McpServer {
             "ping" => jsonrpc_ok(id, &json!({})),
             "tools/list" => self.handle_tools_list(id),
             "tools/call" => self.handle_tools_call(id, params),
-            _ => jsonrpc_error(id, -32601, &format!("Method not found: {method}")),
+            _ => self.rpc_error(id, -32601, &format!("Method not found: {method}")),
         }
+    }
+
+    fn sanitize_error_text(&self, raw_msg: &str) -> String {
+        let term_clean = crate::ansi::sanitize_terminal_text(raw_msg);
+        let redacted = if let Some(ref redactor) = self.error_redactor {
+            redactor.redact(&term_clean).text
+        } else {
+            term_clean
+        };
+        truncate_chars(&redacted, MAX_ERROR_TEXT_CHARS)
+    }
+
+    fn rpc_error(&self, id: &Value, code: i32, message: &str) -> Value {
+        jsonrpc_error(id, code, &self.sanitize_error_text(message))
+    }
+
+    fn tool_err(&self, id: &Value, message: &str) -> Value {
+        tool_error(id, &self.sanitize_error_text(message))
     }
 
     fn handle_tools_list(&self, id: &Value) -> Value {
@@ -461,13 +486,13 @@ impl McpServer {
 
     fn handle_tools_call(&self, id: &Value, params: &Value) -> Value {
         let Some(name) = params.get("name").and_then(Value::as_str) else {
-            return jsonrpc_error(id, -32602, "Invalid params: missing `name`");
+            return self.rpc_error(id, -32602, "Invalid params: missing `name`");
         };
         let args = match params.get("arguments") {
             None | Some(Value::Null) => json!({}),
             Some(v) if v.is_object() => v.clone(),
             Some(_) => {
-                return jsonrpc_error(id, -32602, "Invalid params: `arguments` must be an object");
+                return self.rpc_error(id, -32602, "Invalid params: `arguments` must be an object");
             }
         };
 
@@ -477,25 +502,25 @@ impl McpServer {
             "analyze_secrets" => self.tool_analyze_secrets(id, &args),
             "run_and_scrub" => {
                 if !self.config.allow_exec {
-                    return tool_error(
+                    return self.tool_err(
                         id,
                         "Tool `run_and_scrub` is disabled. Start the server with `agentscrub mcp --allow-exec` to enable command execution.",
                     );
                 }
                 self.tool_run_and_scrub(id, &args)
             }
-            _ => jsonrpc_error(id, -32602, &format!("Unknown tool: {name}")),
+            _ => self.rpc_error(id, -32602, &format!("Unknown tool: {name}")),
         }
     }
 
     fn tool_scrub_log(&self, id: &Value, args: &Value) -> Value {
         let Some(text) = args.get("text").and_then(Value::as_str) else {
-            return jsonrpc_error(id, -32602, "Invalid params: `text` string is required");
+            return self.rpc_error(id, -32602, "Invalid params: `text` string is required");
         };
 
         let scrubber = match self.scrubber_for_args(args) {
             Ok(s) => s,
-            Err(msg) => return tool_error(id, &msg),
+            Err(msg) => return self.tool_err(id, &msg),
         };
 
         let res = scrubber.scrub(text);
@@ -517,25 +542,29 @@ impl McpServer {
 
     fn tool_scrub_file(&self, id: &Value, args: &Value) -> Value {
         let Some(path) = args.get("path").and_then(Value::as_str) else {
-            return jsonrpc_error(id, -32602, "Invalid params: `path` string is required");
+            return self.rpc_error(id, -32602, "Invalid params: `path` string is required");
         };
+        if let Err(msg) = reject_unsafe_raw_path(path, "path") {
+            return self.tool_err(id, &msg);
+        }
+
         let tail_bytes = match args.get("tail_bytes") {
             None | Some(Value::Null) => DEFAULT_MAX_FILE_BYTES,
             Some(val) => {
                 let Some(raw_bytes) = val.as_u64() else {
-                    return tool_error(
+                    return self.tool_err(
                         id,
                         "`tail_bytes` must be a positive integer between 1024 and 16777216",
                     );
                 };
                 let Ok(parsed) = usize::try_from(raw_bytes) else {
-                    return tool_error(
+                    return self.tool_err(
                         id,
                         "`tail_bytes` exceeds the 16 MiB (16777216 byte) safety limit",
                     );
                 };
                 if !(MIN_TAIL_BYTES..=MAX_FILE_BYTES).contains(&parsed) {
-                    return tool_error(
+                    return self.tool_err(
                         id,
                         &format!(
                             "`tail_bytes` must be between {MIN_TAIL_BYTES} and {MAX_FILE_BYTES} bytes (got {parsed})"
@@ -548,28 +577,31 @@ impl McpServer {
 
         let scrubber = match self.scrubber_for_args(args) {
             Ok(s) => s,
-            Err(msg) => return tool_error(id, &msg),
+            Err(msg) => return self.tool_err(id, &msg),
         };
 
         let validated_path = match self.validate_workspace_path(Path::new(path)) {
             Ok(p) => p,
-            Err(msg) => return tool_error(id, &msg),
+            Err(msg) => return self.tool_err(id, &msg),
         };
 
-        let raw = match read_file_tail_utf8(&validated_path, tail_bytes) {
-            Ok(content) => content,
-            Err(e) => return tool_error(id, &format!("Failed to read `{path}`: {e}")),
-        };
+        let raw =
+            match read_file_tail_utf8(&validated_path, tail_bytes, self.effective_roots.as_deref())
+            {
+                Ok(content) => content,
+                Err(e) => return self.tool_err(id, &format!("Failed to read `{path}`: {e}")),
+            };
 
         let res = scrubber.scrub(&raw);
         let display_text = format_scrub_display_text(&res, scrubber.config().summary_footer);
+        let safe_echo_path = self.sanitize_error_text(path);
 
         jsonrpc_ok(
             id,
             &json!({
                 "content": [{ "type": "text", "text": display_text }],
                 "structuredContent": {
-                    "path": path,
+                    "path": safe_echo_path,
                     "output": res.output,
                     "stats": res.stats,
                     "findings": res.findings
@@ -581,12 +613,12 @@ impl McpServer {
 
     fn tool_analyze_secrets(&self, id: &Value, args: &Value) -> Value {
         let Some(text) = args.get("text").and_then(Value::as_str) else {
-            return jsonrpc_error(id, -32602, "Invalid params: `text` string is required");
+            return self.rpc_error(id, -32602, "Invalid params: `text` string is required");
         };
 
         let scrubber = match self.scrubber_for_args(args) {
             Ok(s) => s,
-            Err(msg) => return tool_error(id, &msg),
+            Err(msg) => return self.tool_err(id, &msg),
         };
 
         let analysis = scrubber.analyze_secrets(text);
@@ -604,26 +636,37 @@ impl McpServer {
 
     fn tool_run_and_scrub(&self, id: &Value, args: &Value) -> Value {
         let Some(program) = args.get("program").and_then(Value::as_str) else {
-            return jsonrpc_error(id, -32602, "Invalid params: `program` string is required");
+            return self.rpc_error(id, -32602, "Invalid params: `program` string is required");
         };
+        if program.trim().is_empty() || program.contains('\0') {
+            return self.tool_err(
+                id,
+                "Invalid `program`: executable name must be non-empty and must not contain NUL bytes",
+            );
+        }
+
         let cmd_args: Vec<String> = match args.get("args") {
             None | Some(Value::Null) => Vec::new(),
             Some(Value::Array(arr)) => {
                 let mut parsed = Vec::with_capacity(arr.len());
                 for item in arr {
                     let Some(s) = item.as_str() else {
-                        return jsonrpc_error(
+                        return self.rpc_error(
                             id,
                             -32602,
                             "Invalid params: every element of `args` must be a string",
                         );
                     };
+                    if s.contains('\0') {
+                        return self
+                            .tool_err(id, "Invalid `args`: arguments must not contain NUL bytes");
+                    }
                     parsed.push(s.to_string());
                 }
                 parsed
             }
             Some(_) => {
-                return jsonrpc_error(
+                return self.rpc_error(
                     id,
                     -32602,
                     "Invalid params: `args` must be an array of strings",
@@ -633,9 +676,14 @@ impl McpServer {
 
         let explicit_cwd: Option<&str> = match args.get("cwd") {
             None | Some(Value::Null) => None,
-            Some(Value::String(s)) => Some(s.as_str()),
+            Some(Value::String(s)) => {
+                if let Err(msg) = reject_unsafe_raw_path(s, "cwd") {
+                    return self.tool_err(id, &msg);
+                }
+                Some(s.as_str())
+            }
             Some(_) => {
-                return jsonrpc_error(id, -32602, "Invalid params: `cwd` must be a string");
+                return self.rpc_error(id, -32602, "Invalid params: `cwd` must be a string");
             }
         };
 
@@ -643,7 +691,7 @@ impl McpServer {
             None | Some(Value::Null) => DEFAULT_EXEC_TIMEOUT_MS,
             Some(val) => {
                 let Some(ms) = val.as_u64() else {
-                    return tool_error(
+                    return self.tool_err(
                         id,
                         &format!(
                             "`timeout_ms` must be an integer between 1 and {MAX_EXEC_TIMEOUT_MS}"
@@ -651,7 +699,7 @@ impl McpServer {
                     );
                 };
                 if !(1..=MAX_EXEC_TIMEOUT_MS).contains(&ms) {
-                    return tool_error(
+                    return self.tool_err(
                         id,
                         &format!(
                             "`timeout_ms` must be between 1 and {MAX_EXEC_TIMEOUT_MS} ms (got {ms})"
@@ -666,7 +714,7 @@ impl McpServer {
             None | Some(Value::Null) => DEFAULT_MAX_EXEC_OUTPUT_BYTES,
             Some(val) => {
                 let Some(raw_bytes) = val.as_u64() else {
-                    return tool_error(
+                    return self.tool_err(
                         id,
                         &format!(
                             "`max_output_bytes` must be an integer between 1 and {MAX_EXEC_OUTPUT_BYTES}"
@@ -674,7 +722,7 @@ impl McpServer {
                     );
                 };
                 let Ok(parsed) = usize::try_from(raw_bytes) else {
-                    return tool_error(
+                    return self.tool_err(
                         id,
                         &format!(
                             "`max_output_bytes` exceeds the {MAX_EXEC_OUTPUT_BYTES} byte safety limit"
@@ -682,7 +730,7 @@ impl McpServer {
                     );
                 };
                 if !(1..=MAX_EXEC_OUTPUT_BYTES).contains(&parsed) {
-                    return tool_error(
+                    return self.tool_err(
                         id,
                         &format!(
                             "`max_output_bytes` must be between 1 and {MAX_EXEC_OUTPUT_BYTES} bytes (got {parsed})"
@@ -695,30 +743,28 @@ impl McpServer {
 
         let scrubber = match self.scrubber_for_args(args) {
             Ok(s) => s,
-            Err(msg) => return tool_error(id, &msg),
+            Err(msg) => return self.tool_err(id, &msg),
         };
 
         let resolved_cwd: Option<PathBuf> = match explicit_cwd {
             Some(dir_str) => match self.validate_workspace_path(Path::new(dir_str)) {
                 Ok(canon) => {
                     if !canon.is_dir() {
-                        return tool_error(
+                        return self.tool_err(
                             id,
                             &format!("Invalid `cwd`: `{dir_str}` is not a directory"),
                         );
                     }
                     Some(canon)
                 }
-                Err(msg) => return tool_error(id, &msg),
+                Err(msg) => return self.tool_err(id, &msg),
             },
             None => match self.effective_roots {
                 None => None,
                 Some(ref roots) => {
                     if roots.is_empty() {
-                        return tool_error(
-                            id,
-                            "Access denied: no valid workspace root is configured",
-                        );
+                        return self
+                            .tool_err(id, "Access denied: no valid workspace root is configured");
                     }
                     let cwd_in_roots = std::env::current_dir()
                         .and_then(std::fs::canonicalize)
@@ -741,7 +787,7 @@ impl McpServer {
 
         let (exit_code, raw_output) = match run_command_merged(program, &cmd_args, run_opts) {
             Ok(res) => res,
-            Err(e) => return tool_error(id, &format!("Failed to execute `{program}`: {e}")),
+            Err(e) => return self.tool_err(id, &format!("Failed to execute `{program}`: {e}")),
         };
 
         let res = scrubber.scrub(&raw_output);
@@ -826,7 +872,7 @@ impl McpServer {
         let operator_enforces_entropy =
             self.config.base_config.redact_secrets && self.config.base_config.redact_entropy;
 
-        let mut cfg = if let Some(preset_str) = args.get("preset").and_then(Value::as_str) {
+        let mut cfg = if let Some(preset_str) = parse_optional_str(args, "preset")? {
             let preset = match preset_str {
                 "default" => Preset::Default,
                 "aggressive" => Preset::Aggressive,
@@ -857,16 +903,16 @@ impl McpServer {
             self.config.base_config.clone()
         };
 
-        if let Some(v) = args.get("strip_ansi").and_then(Value::as_bool) {
+        if let Some(v) = parse_optional_bool(args, "strip_ansi")? {
             cfg.strip_ansi = v;
         }
-        if let Some(v) = args.get("collapse_progress").and_then(Value::as_bool) {
+        if let Some(v) = parse_optional_bool(args, "collapse_progress")? {
             cfg.collapse_progress = v;
         }
-        if let Some(v) = args.get("deduplicate").and_then(Value::as_bool) {
+        if let Some(v) = parse_optional_bool(args, "deduplicate")? {
             cfg.deduplicate = v;
         }
-        if let Some(v) = args.get("redact_secrets").and_then(Value::as_bool) {
+        if let Some(v) = parse_optional_bool(args, "redact_secrets")? {
             if !v && self.config.base_config.redact_secrets {
                 return Err(
                     "Disabling `redact_secrets` over MCP is not permitted unless the server was started with `--no-redact`"
@@ -875,7 +921,7 @@ impl McpServer {
             }
             cfg.redact_secrets = v;
         }
-        if let Some(v) = args.get("redact_entropy").and_then(Value::as_bool) {
+        if let Some(v) = parse_optional_bool(args, "redact_entropy")? {
             if !v && operator_enforces_entropy {
                 return Err(
                     "Disabling `redact_entropy` over MCP is not permitted unless the server was started with `--no-entropy` or `--no-redact`"
@@ -884,7 +930,7 @@ impl McpServer {
             }
             cfg.redact_entropy = v;
         }
-        if let Some(v) = args.get("redact_style").and_then(Value::as_str) {
+        if let Some(v) = parse_optional_str(args, "redact_style")? {
             cfg.redact_style = match v {
                 "labeled" => RedactStyle::Labeled,
                 "indexed" => RedactStyle::Indexed,
@@ -892,14 +938,14 @@ impl McpServer {
                 other => return Err(format!("Unknown redact_style `{other}`")),
             };
         }
-        if let Some(v) = args.get("max_lines").and_then(Value::as_u64) {
-            cfg.max_lines = Some(usize::try_from(v).map_err(|_| "max_lines overflow")?);
+        if let Some(v) = parse_optional_usize(args, "max_lines")? {
+            cfg.max_lines = Some(v);
         }
-        if let Some(v) = args.get("context_before").and_then(Value::as_u64) {
-            cfg.context_before = usize::try_from(v).map_err(|_| "context_before overflow")?;
+        if let Some(v) = parse_optional_usize(args, "context_before")? {
+            cfg.context_before = v;
         }
-        if let Some(v) = args.get("context_after").and_then(Value::as_u64) {
-            cfg.context_after = usize::try_from(v).map_err(|_| "context_after overflow")?;
+        if let Some(v) = parse_optional_usize(args, "context_after")? {
+            cfg.context_after = v;
         }
         if let Some(val) = args.get("entropy_threshold") {
             if !val.is_null() {
@@ -920,10 +966,10 @@ impl McpServer {
                 };
             }
         }
-        if let Some(v) = args.get("summary_footer").and_then(Value::as_bool) {
+        if let Some(v) = parse_optional_bool(args, "summary_footer")? {
             cfg.summary_footer = v;
         }
-        if let Some(v) = args.get("token_estimator").and_then(Value::as_str) {
+        if let Some(v) = parse_optional_str(args, "token_estimator")? {
             cfg.token_estimator = match v {
                 "bpe-approx" => TokenEstimatorMode::BpeApprox,
                 "chars4" => TokenEstimatorMode::Chars4,
@@ -934,6 +980,108 @@ impl McpServer {
         cfg.validate().map_err(|e| e.to_string())?;
         Ok(cfg)
     }
+}
+
+fn parse_optional_bool(args: &Value, key: &str) -> Result<Option<bool>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(b)) => Ok(Some(*b)),
+        Some(_) => Err(format!("`{key}` must be a boolean")),
+    }
+}
+
+fn parse_optional_str<'a>(args: &'a Value, key: &str) -> Result<Option<&'a str>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.as_str())),
+        Some(_) => Err(format!("`{key}` must be a string")),
+    }
+}
+
+fn parse_optional_usize(args: &Value, key: &str) -> Result<Option<usize>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(val) => {
+            let Some(raw) = val.as_u64() else {
+                return Err(format!("`{key}` must be a non-negative integer"));
+            };
+            usize::try_from(raw)
+                .map(Some)
+                .map_err(|_| format!("`{key}` value overflows platform usize"))
+        }
+    }
+}
+
+fn is_valid_rpc_id(id_val: &Value) -> bool {
+    if id_val.is_i64() || id_val.is_u64() {
+        return true;
+    }
+    let Some(s) = id_val.as_str() else {
+        return false;
+    };
+    s.len() <= MAX_RPC_ID_BYTES
+        && !s.chars().any(|c| {
+            c.is_control()
+                || crate::ansi::is_bidi_control(c)
+                || matches!(c, '\u{2028}' | '\u{2029}')
+        })
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(max_chars + 3);
+    for ch in s.chars().take(max_chars) {
+        out.push(ch);
+    }
+    out.push_str("...");
+    out
+}
+
+fn reject_unsafe_raw_path(raw: &str, field: &str) -> Result<(), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(format!("Invalid `{field}`: path must not be empty"));
+    }
+    if raw.contains('\0') {
+        return Err(format!(
+            "Invalid `{field}`: path must not contain NUL bytes"
+        ));
+    }
+    if trimmed.starts_with(r"\\.\")
+        || trimmed.starts_with(r"\\?\")
+        || trimmed.starts_with("//./")
+        || trimmed.starts_with("//?/")
+    {
+        return Err(format!(
+            "Access denied: `{field}` device namespace paths are not permitted"
+        ));
+    }
+    // Block Windows reserved DOS device basenames (`CON`, `PRN`, `AUX`, `NUL`, `COM1..9`, `LPT1..9`)
+    // across all platforms so cross-platform agents never hang on special device handles.
+    let leaf = trimmed
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(trimmed)
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim_end_matches(' ');
+    let upper = leaf.to_ascii_uppercase();
+    let is_dos_device = matches!(
+        upper.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) || (upper.len() == 4
+        && (upper.starts_with("COM") || upper.starts_with("LPT"))
+        && upper.as_bytes()[3].is_ascii_digit()
+        && upper.as_bytes()[3] != b'0');
+    if is_dos_device {
+        return Err(format!(
+            "Access denied: `{field}` targets a reserved device node"
+        ));
+    }
+    Ok(())
 }
 
 fn ancestor_is_within_roots(abs_path: &Path, roots: &[PathBuf]) -> bool {
@@ -1082,12 +1230,16 @@ fn read_bounded_line<R: BufRead>(
     }
 }
 
-fn read_file_tail_utf8(path: &Path, max_bytes: usize) -> io::Result<String> {
+fn read_file_tail_utf8(
+    path: &Path,
+    max_bytes: usize,
+    enforced_roots: Option<&[PathBuf]>,
+) -> io::Result<String> {
     let pre_meta = std::fs::metadata(path)?;
     if !pre_meta.is_file() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            format!("path is not a regular file: {}", path.display()),
+            "path is not a regular file",
         ));
     }
     let mut file = File::open(path)?;
@@ -1095,8 +1247,17 @@ fn read_file_tail_utf8(path: &Path, max_bytes: usize) -> io::Result<String> {
     if !meta.is_file() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            format!("path is not a regular file: {}", path.display()),
+            "path is not a regular file",
         ));
+    }
+    if let Some(roots) = enforced_roots {
+        let post_canon = std::fs::canonicalize(path)?;
+        if !roots.iter().any(|root| post_canon.starts_with(root)) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "path resolved outside allowed workspace roots",
+            ));
+        }
     }
     let len = meta.len();
     let cap = u64::try_from(max_bytes).unwrap_or(u64::MAX);

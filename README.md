@@ -64,11 +64,15 @@ error[E0382]: borrow of moved value: `payload`
 
 ```text
 AgentScrub Report
-  Lines:    248 -> 15 (-233, 94.0%)
-  Bytes:    21,524 -> 701 (-20,823, 96.7%)
-  Tokens~:  9,908 -> 290 (-9,618, 97.1%)
-  Stages:   ANSI=604 | Progress=139 | Dedup=194 | ErrorCtx=10
-  Secrets:  2 redacted (OPENAI_KEY=1, URL_CREDENTIALS=1)
+  ──────────────────────────────────────────────────────
+  Metric           Input        Output         Saved   Savings
+  Lines:             248  ->        15          -233     94.0%
+  Bytes:          21,524  ->       701       -20,823     96.7%
+  Tokens~:         9,908  ->       290        -9,618     97.1%
+  ──────────────────────────────────────────────────────
+  Stages:   ANSI 604  ·  Progress 139  ·  Dedup 194  ·  ErrorCtx 10
+  Secrets:  2 redacted  (OPENAI_KEY=1, URL_CREDENTIALS=1)
+  Elapsed:  0.84 ms  ·  estimator: bpe-approx
 ```
 
 ---
@@ -180,10 +184,11 @@ cat deploy.log | agentscrub \
 | Flag / Option | Default | Description |
 | --- | --- | --- |
 | `-p, --preset <PRESET>` | `default` | `default`, `aggressive`, `conservative`, or `redact-only` |
-| `-s, --stats` | `false` | Print human-readable savings & redaction report to `stderr` |
+| `-s, --stats` | `false` | Print tabular savings & redaction report to `stderr` |
 | `--stats-json` | `false` | Print JSON metrics to `stderr` (keeps `stdout` clean) |
 | `--json` | `false` | Print `{ "output", "stats", "findings" }` JSON to `stdout` |
 | `--summary-footer` | `false` | Append compact `[AgentScrub: ...]` line to scrubbed output |
+| `--no-color` | `false` | Disable TTY ANSI accents in reports and diagnostics (also honors `NO_COLOR`) |
 | `-o, --output <PATH>` | stdout | Write scrubbed output to file |
 | `--max-lines <N>` | none | Enforce output line cap while prioritizing errors & summaries |
 | `--context-before <N>` | `5` | Lines protected before each detected error/panic/failure |
