@@ -1049,39 +1049,67 @@ fn reject_unsafe_raw_path(raw: &str, field: &str) -> Result<(), String> {
             "Invalid `{field}`: path must not contain NUL bytes"
         ));
     }
-    if trimmed.starts_with(r"\\.\")
-        || trimmed.starts_with(r"\\?\")
-        || trimmed.starts_with("//./")
-        || trimmed.starts_with("//?/")
+    let b = trimmed.as_bytes();
+    let is_sep = |c: u8| c == b'/' || c == b'\\';
+    if b.len() >= 4
+        && ((is_sep(b[0]) && is_sep(b[1]) && matches!(b[2], b'.' | b'?') && is_sep(b[3]))
+            || (is_sep(b[0]) && b[1] == b'?' && b[2] == b'?' && is_sep(b[3])))
     {
         return Err(format!(
             "Access denied: `{field}` device namespace paths are not permitted"
         ));
     }
-    // Block Windows reserved DOS device basenames (`CON`, `PRN`, `AUX`, `NUL`, `COM1..9`, `LPT1..9`)
-    // across all platforms so cross-platform agents never hang on special device handles.
-    let leaf = trimmed
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or(trimmed)
-        .split('.')
-        .next()
-        .unwrap_or("")
-        .trim_end_matches(' ');
-    let upper = leaf.to_ascii_uppercase();
-    let is_dos_device = matches!(
-        upper.as_str(),
-        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
-    ) || (upper.len() == 4
-        && (upper.starts_with("COM") || upper.starts_with("LPT"))
-        && upper.as_bytes()[3].is_ascii_digit()
-        && upper.as_bytes()[3] != b'0');
-    if is_dos_device {
-        return Err(format!(
-            "Access denied: `{field}` targets a reserved device node"
-        ));
+
+    // Strip any leading drive prefix (`C:` in `C:NUL` or `C:\dir\CON:stream`) and inspect every
+    // path segment across both `.` and `:` (ADS / trailing colon) separators.
+    let without_drive = if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+        &trimmed[2..]
+    } else {
+        trimmed
+    };
+
+    for seg in without_drive.split(['/', '\\']) {
+        if seg.is_empty() {
+            continue;
+        }
+        let stem = seg.split(['.', ':']).next().unwrap_or("").trim();
+        if is_windows_dos_device_stem(stem) {
+            return Err(format!(
+                "Access denied: `{field}` targets a reserved device node"
+            ));
+        }
     }
     Ok(())
+}
+
+fn is_windows_dos_device_stem(stem: &str) -> bool {
+    let upper = stem.to_ascii_uppercase();
+    if matches!(
+        upper.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$" | "CLOCK$"
+    ) {
+        return true;
+    }
+    if let Some(rest) = upper
+        .strip_prefix("COM")
+        .or_else(|| upper.strip_prefix("LPT"))
+    {
+        return matches!(
+            rest,
+            "1" | "2"
+                | "3"
+                | "4"
+                | "5"
+                | "6"
+                | "7"
+                | "8"
+                | "9"
+                | "\u{00B9}"
+                | "\u{00B2}"
+                | "\u{00B3}"
+        );
+    }
+    false
 }
 
 fn ancestor_is_within_roots(abs_path: &Path, roots: &[PathBuf]) -> bool {

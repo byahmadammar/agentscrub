@@ -68,7 +68,7 @@ static BUILTIN_RULES: LazyLock<Vec<BuiltinRule>> = LazyLock::new(|| {
         // 1. Multi-line PEM, PGP & PuTTY private keys (complete, head-truncated, or tail-truncated)
         (
             "PRIVATE_KEY",
-            r"-----BEGIN (?:[A-Z0-9-]+ )*PRIVATE KEY(?: BLOCK)?-----(?:[\s\S]*?-----END (?:[A-Z0-9-]+ )*PRIVATE KEY(?: BLOCK)?-----|(?:\r?\n|\\r?\\n)(?:[ \t]*(?:[A-Za-z0-9+/=]{16,}|[A-Za-z0-9+/]{2,15}={1,2}|=[A-Za-z0-9+/]{4}|(?:Proc-Type|DEK-Info|Version|Comment|Hash|Charset):[^\r\n\\]*)|[ \t]*)+)",
+            r"-----BEGIN (?:[A-Z0-9-]+ )*PRIVATE KEY(?: BLOCK)?-----(?:[\s\S]*?-----END (?:[A-Z0-9-]+ )*PRIVATE KEY(?: BLOCK)?-----|(?:\r?\n|\\r?\\n)(?:[ \t]*(?:[A-Za-z0-9+/=]{16,}|[A-Za-z0-9+/]{2,15}={1,2}|=[A-Za-z0-9+/]{4}|(?:Proc-Type|DEK-Info|Version|Comment|Hash|Charset):[^\r\n\\]+)(?:(?:(?:\r?\n|\\r?\\n)[ \t]*)*(?:\r?\n|\\r?\\n)[ \t]*(?:[A-Za-z0-9+/=]{16,}|[A-Za-z0-9+/]{2,15}={1,2}|=[A-Za-z0-9+/]{4}|(?:Proc-Type|DEK-Info|Version|Comment|Hash|Charset):[^\r\n\\]+))*))",
             None,
             false,
         ),
@@ -405,6 +405,25 @@ static GENERIC_SECRET_RULES: LazyLock<Vec<BuiltinRule>> = LazyLock::new(|| {
             secret_group: Some(1),
             skip_placeholders: true,
         },
+        // Unterminated quoted secrets (e.g. closing quote swallowed by an unterminated C1/OSC sequence or line truncation)
+        BuiltinRule {
+            name: "GENERIC_SECRET",
+            regex: Regex::new(
+                r#"(?i)(?:["']?\b[A-Z0-9_-]*?(?:PASSWORD|PASSWD|PASSPHRASE|DB[_-]?PASS(?:WORD)?|CLIENT[_-]?SECRET|WEBHOOK[_-]?SECRET|SIGNING[_-]?KEY|ENCRYPTION[_-]?KEY|PRIVATE[_-]?KEY|API[_-]?KEY|AUTH[_-]?TOKEN|ACCESS[_-]?TOKEN|REFRESH[_-]?TOKEN|BEARER[_-]?TOKEN)\b["']?\s*(?:=|:)\s*|--(?:password|passwd|passphrase|secret|api-key|token|auth-token)(?:=|\s+))"([^"\r\n]{6,128})(?:\r|\n|$)"#,
+            )
+            .expect("valid unterminated double-quoted secret regex"),
+            secret_group: Some(1),
+            skip_placeholders: true,
+        },
+        BuiltinRule {
+            name: "GENERIC_SECRET",
+            regex: Regex::new(
+                r#"(?i)(?:["']?\b[A-Z0-9_-]*?(?:PASSWORD|PASSWD|PASSPHRASE|DB[_-]?PASS(?:WORD)?|CLIENT[_-]?SECRET|WEBHOOK[_-]?SECRET|SIGNING[_-]?KEY|ENCRYPTION[_-]?KEY|PRIVATE[_-]?KEY|API[_-]?KEY|AUTH[_-]?TOKEN|ACCESS[_-]?TOKEN|REFRESH[_-]?TOKEN|BEARER[_-]?TOKEN)\b["']?\s*(?:=|:)\s*|--(?:password|passwd|passphrase|secret|api-key|token|auth-token)(?:=|\s+))'([^'\r\n]{6,128})(?:\r|\n|$)"#,
+            )
+            .expect("valid unterminated single-quoted secret regex"),
+            secret_group: Some(1),
+            skip_placeholders: true,
+        },
         BuiltinRule {
             name: "GENERIC_SECRET",
             regex: Regex::new(
@@ -534,10 +553,10 @@ impl Redactor {
                 input_occupied.insert(span.start, span.end);
             }
 
-            // When 7-bit ESC or 8-bit C1 string sequences are present (e.g., `--no-ansi`,
-            // `--preset redact-only`, or `analyze_secrets` on raw logs), also scan an OSC-preserving
-            // view so secrets embedded inside OSC-8 hyperlink URLs or OSC titles never escape.
-            if has_osc_or_c1_escape(input) {
+            // When 7-bit or 8-bit string-control sequences (`OSC`, `DCS`, `SOS`, `PM`, `APC`)
+            // are present (e.g., `--no-ansi`, `--preset redact-only`, or `analyze_secrets`),
+            // also scan an OSC-preserving view so secrets inside OSC-8 URLs or titles never escape.
+            if has_string_control_escape(input) {
                 let (osc_view, osc_map) =
                     crate::ansi::strip_invisible_preserving_osc_with_byte_map(input);
                 for mut extra in self.collect_spans_in_view(&osc_view) {
@@ -1321,15 +1340,21 @@ fn needs_smuggling_or_ansi_view(input: &str) -> bool {
     false
 }
 
-/// Returns `true` if `input` contains 7-bit `ESC` or 8-bit `C1` control sequences that could carry
-/// OSC/DCS payloads containing secrets.
-fn has_osc_or_c1_escape(input: &str) -> bool {
+/// Returns `true` only when `input` contains 7-bit (`ESC ]/P/X/^/_`) or 8-bit C1
+/// (`0x90/0x98/0x9D/0x9E/0x9F`) string-control introducers that could carry OSC/DCS payloads.
+fn has_string_control_escape(input: &str) -> bool {
     let bytes = input.as_bytes();
     for (i, &b) in bytes.iter().enumerate() {
-        if b == 0x1B {
+        if b == 0x1B
+            && i + 1 < bytes.len()
+            && matches!(bytes[i + 1], b']' | b'P' | b'X' | b'^' | b'_')
+        {
             return true;
         }
-        if b == 0xC2 && i + 1 < bytes.len() && (0x80..=0x9F).contains(&bytes[i + 1]) {
+        if b == 0xC2
+            && i + 1 < bytes.len()
+            && matches!(bytes[i + 1], 0x90 | 0x98 | 0x9D | 0x9E | 0x9F)
+        {
             return true;
         }
     }
@@ -1337,16 +1362,23 @@ fn has_osc_or_c1_escape(input: &str) -> bool {
 }
 
 /// Maps a `[start, end)` span matched in a byte-mapped stripped view back onto valid UTF-8
-/// boundaries in `input`, absorbing any trailing `BiDi` or zero-width format characters clinging
-/// directly to the end of the secret (while leaving ANSI styling and emoji ZWJ sequences intact).
+/// boundaries in `input`, snapping multi-byte lead offsets cleanly and absorbing any trailing
+/// `BiDi` or zero-width format characters clinging directly to the end of the secret.
 fn map_span_to_input(input: &str, byte_map: &[usize], span: &mut SpanReplacement) {
     if span.start >= span.end || span.end > byte_map.len() {
         span.start = 0;
         span.end = 0;
         return;
     }
-    let orig_start = byte_map[span.start];
-    let mut orig_end = byte_map[span.end - 1] + 1;
+    let mut orig_start = byte_map[span.start].min(input.len());
+    while orig_start > 0 && !input.is_char_boundary(orig_start) {
+        orig_start -= 1;
+    }
+
+    let mut orig_end = byte_map[span.end - 1].saturating_add(1).min(input.len());
+    while orig_end < input.len() && !input.is_char_boundary(orig_end) {
+        orig_end += 1;
+    }
 
     // Absorb trailing BiDi overrides or zero-width format chars immediately clinging to the secret
     // (e.g., `AKIA\u{202E}IOSFODNN7EXAMPLE\u{202C}`), without touching ZWJ (`\u{200D}`) or ANSI.

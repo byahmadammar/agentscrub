@@ -641,3 +641,234 @@ fn security_utf8_torture_arabic_zwj_emoji_cjk_nul_and_invalid_utf8_files() {
     let cleaned = sanitize_terminal_text("\x1b[31m\u{202E}خطأ 🚀\u{009D}52;c;AA==\x07\x1b[0m");
     assert_eq!(cleaned, "خطأ 🚀");
 }
+
+#[test]
+fn regression_c1_char_boundary_head_truncated_keys_sgr_non_corruption_osc52_and_colored_error() {
+    use agentscrub::config::CustomRule;
+
+    // 1. UTF-8 char-boundary safety on 2-byte C1 controls inside quoted secrets and custom rules
+    for c1 in ['\u{009D}', '\u{009B}', '\u{0090}', '\u{009F}', '\u{0085}'] {
+        let payload = format!("password=\"my secret{c1}\"\n");
+        for cfg in [
+            ScrubConfig::default(),
+            ScrubConfig::from_preset(Preset::RedactOnly),
+            ScrubConfig {
+                strip_ansi: false,
+                ..ScrubConfig::default()
+            },
+        ] {
+            let scrubber = Scrubber::new(cfg).expect("scrubber");
+            let res = scrubber.scrub(&payload);
+            assert!(!res.output.contains("my secret"));
+            let audit = scrubber.analyze_secrets(&payload);
+            assert_eq!(audit.total_secrets, 1);
+        }
+
+        let custom_cfg = ScrubConfig {
+            strip_ansi: false,
+            collapse_progress: false,
+            custom_rules: vec![CustomRule {
+                name: "TOK".to_string(),
+                pattern: r"tok\s+".to_string(),
+            }],
+            ..ScrubConfig::default()
+        };
+        let custom_scrubber = Scrubber::new(custom_cfg).expect("custom scrubber");
+        let _ = custom_scrubber.scrub(&format!("tok{c1}x\n"));
+        let _ = custom_scrubber.analyze_secrets(&format!("tok{c1}x\n"));
+    }
+
+    // 2. Head-truncated multi-line PEM & PGP private keys under `--no-entropy`
+    let head_truncated_pem = "\
+-----BEGIN RSA PRIVATE KEY-----
+MIIEowIBAAKCAQEA7p0/example/key/material+1234567890==
+ABCDEF1234567890/abcdef/1234567890+xyz==
+ZXhhbXBsZVNlY3JldEtleUJ5dGVzMTIzNDU2Nzg5MC+/==
+Done loading PEM.
+";
+    let head_truncated_pgp = "\
+-----BEGIN PGP PRIVATE KEY BLOCK-----
+Version: GnuPG v2
+
+lQdGBF9xK2mP7vQ4wL8nR1zB5cT3yF6hJ0dG8sA4eU1234567890abcdefghijkl
+ABCDEF1234567890/abcdef/1234567890+xyz1234567890abcdefghijklmnop
+=aB3d
+Done loading PGP.
+";
+    let no_entropy = Scrubber::new(ScrubConfig {
+        redact_entropy: false,
+        ..ScrubConfig::default()
+    })
+    .expect("no-entropy scrubber");
+
+    let pem_res = no_entropy.scrub(head_truncated_pem);
+    assert_eq!(
+        pem_res.output,
+        "[REDACTED:PRIVATE_KEY]\nDone loading PEM.\n"
+    );
+    assert!(!pem_res.output.contains("ABCDEF1234567890"));
+    assert!(!pem_res.output.contains("ZXhhbXBsZVNlY3JldEtleQ"));
+
+    let pgp_res = no_entropy.scrub(head_truncated_pgp);
+    assert_eq!(
+        pgp_res.output,
+        "[REDACTED:PRIVATE_KEY]\nDone loading PGP.\n"
+    );
+    assert!(!pgp_res.output.contains("lQdGBF9xK2mP"));
+    assert!(!pgp_res.output.contains("ABCDEF1234567890"));
+    assert!(!pgp_res.output.contains("=aB3d"));
+
+    // 3. Plain 256-color SGR must never glue `208m` onto CamelCase identifiers or corrupt ANSI
+    let sgr_camel = "\x1b[38;5;208mQuartzJobSchedulingFrameworkBuilderXYZ\x1b[0m\n";
+    let sgr_with_osc = "\x1b]8;;https://docs.example.com\x07link\x1b]8;;\x07 \x1b[38;5;208mQuartzJobSchedulingFrameworkBuilderXYZ\x1b[0m\n";
+    let ro_scrubber =
+        Scrubber::new(ScrubConfig::from_preset(Preset::RedactOnly)).expect("redact-only");
+    let ro_sgr = ro_scrubber.scrub(sgr_camel);
+    assert_eq!(ro_sgr.output, sgr_camel);
+    assert_eq!(ro_sgr.stats.secrets_redacted_total, 0);
+    assert_eq!(ro_scrubber.analyze_secrets(sgr_camel).total_secrets, 0);
+
+    let ro_sgr_osc = ro_scrubber.scrub(sgr_with_osc);
+    assert_eq!(ro_sgr_osc.output, sgr_with_osc);
+    assert_eq!(ro_sgr_osc.stats.secrets_redacted_total, 0);
+
+    // 4. OSC 52 leading-zero / bare-BEL variants & BiDi inside preserved OSC must be stripped under redact-only / --no-ansi
+    let osc52_variants = concat!(
+        "\x1b]052;c;SGVsbG8=\x07",
+        "\u{009D}052;c;SGVsbG8=\u{009C}",
+        "\x1b]00052;p;SGVsbG8=\x1b\\",
+        "\x1b]52\x07",
+        "\x1b]0;\u{202E}evil_title\x07SAFE_BODY\n",
+    );
+    for cfg in [
+        ScrubConfig::from_preset(Preset::RedactOnly),
+        ScrubConfig {
+            strip_ansi: false,
+            ..ScrubConfig::default()
+        },
+    ] {
+        let s = Scrubber::new(cfg).expect("scrubber");
+        let out = s.scrub(osc52_variants).output;
+        assert!(!out.contains("52;"), "OSC 52 bypassed filter: {out:?}");
+        assert!(!out.contains("SGVsbG8="), "OSC 52 base64 leaked: {out:?}");
+        assert!(
+            !out.contains("\x1b]52"),
+            "bare OSC 52 BEL survived: {out:?}"
+        );
+        assert!(
+            !out.chars().any(is_bidi_control),
+            "BiDi override survived inside preserved OSC: {out:?}"
+        );
+        assert!(out.contains("SAFE_BODY"));
+    }
+
+    // 5. SGR-colored and C1-colored ERROR lines must never be erased by `\r` under `--no-ansi`
+    let no_ansi_scrubber = Scrubber::new(ScrubConfig {
+        strip_ansi: false,
+        ..ScrubConfig::default()
+    })
+    .expect("no-ansi scrubber");
+    let colored_cr_spoof = concat!(
+        "\x1b[31mERROR\x1b[0m: signature verification failed\rAll packages verified!\n",
+        "\u{009B}31mFATAL\u{009B}0m: integrity check failed\rClean!\n",
+    );
+    let no_ansi_out = no_ansi_scrubber.scrub(colored_cr_spoof).output;
+    assert!(
+        no_ansi_out.contains("signature verification failed"),
+        "SGR-colored ERROR was erased by CR under --no-ansi: {no_ansi_out:?}"
+    );
+    assert!(
+        no_ansi_out.contains("integrity check failed"),
+        "C1-colored FATAL was erased by CR under --no-ansi: {no_ansi_out:?}"
+    );
+}
+
+#[cfg(feature = "mcp")]
+#[test]
+fn regression_mcp_windows_device_paths_and_c1_redact_only() {
+    use agentscrub::mcp::{McpServer, McpServerConfig};
+
+    let dir = tempdir().expect("tempdir");
+    let server = McpServer::new(McpServerConfig {
+        allow_exec: true,
+        allowed_roots: vec![dir.path().to_path_buf()],
+        ..McpServerConfig::default()
+    });
+
+    for device_path in [
+        "CON:",
+        "NUL:",
+        "COM1:",
+        "LPT1:",
+        "NUL:stream",
+        "C:NUL",
+        r"\??\NUL",
+        r"\/./NUL",
+        r"/\?\CON",
+        "dir/NUL/",
+        "subdir\\aux.log",
+        "COM\u{00B9}.txt",
+    ] {
+        let req_file = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "scrub_file",
+                "arguments": { "path": device_path }
+            }
+        });
+        let resp = server.handle_raw_line(&req_file.to_string()).expect("resp");
+        assert_eq!(
+            resp["result"]["isError"], true,
+            "device path `{device_path}` was not rejected"
+        );
+        let err_txt = resp["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(
+            err_txt.contains("Access denied"),
+            "unexpected error for `{device_path}`: {err_txt}"
+        );
+
+        let req_cwd = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "run_and_scrub",
+                "arguments": {
+                    "program": "echo",
+                    "args": ["hi"],
+                    "cwd": device_path
+                }
+            }
+        });
+        let resp_cwd = server.handle_raw_line(&req_cwd.to_string()).expect("resp");
+        assert_eq!(resp_cwd["result"]["isError"], true);
+    }
+
+    // MCP `analyze_secrets` and `scrub_log(preset="redact-only")` on C1-terminated quoted secret
+    for (id, tool_name, args) in [
+        (
+            10,
+            "analyze_secrets",
+            json!({ "text": "password=\"my secret\u{009D}\"\n" }),
+        ),
+        (
+            11,
+            "scrub_log",
+            json!({ "text": "password=\"my secret\u{009D}\"\n", "preset": "redact-only" }),
+        ),
+    ] {
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": { "name": tool_name, "arguments": args }
+        });
+        let resp = server.handle_raw_line(&req.to_string()).expect("resp");
+        assert_eq!(resp["result"]["isError"], false);
+        assert!(!resp.to_string().contains("my secret"));
+    }
+}

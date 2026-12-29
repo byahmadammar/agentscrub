@@ -65,10 +65,10 @@ error[E0382]: borrow of moved value: `payload`
 ```text
 AgentScrub Report
   ──────────────────────────────────────────────────────
-  Metric           Input        Output         Saved   Savings
-  Lines:             248  ->        15          -233     94.0%
-  Bytes:          21,524  ->       701       -20,823     96.7%
-  Tokens~:         9,908  ->       290        -9,618     97.1%
+  Metric       Input        Output       Saved   Savings
+  Lines:         248  ->        15        -233     94.0%
+  Bytes:      21,524  ->       701     -20,823     96.7%
+  Tokens~:     9,908  ->       290      -9,618     97.1%
   ──────────────────────────────────────────────────────
   Stages:   ANSI 604  ·  Progress 139  ·  Dedup 194  ·  ErrorCtx 10
   Secrets:  2 redacted  (OPENAI_KEY=1, URL_CREDENTIALS=1)

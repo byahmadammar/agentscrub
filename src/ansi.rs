@@ -159,7 +159,7 @@ fn sanitize_passthrough_mode(input: &str) -> AnsiOutput {
             if let Some((next_idx, _, allow_in_no_ansi)) = parse_escape_sequence(bytes, i) {
                 if allow_in_no_ansi {
                     if let Ok(seq) = std::str::from_utf8(&bytes[i..next_idx]) {
-                        out.push_str(seq);
+                        push_sanitized_preserved_escape(&mut out, seq, &mut stripped);
                     }
                 } else {
                     stripped += 1;
@@ -173,7 +173,7 @@ fn sanitize_passthrough_mode(input: &str) -> AnsiOutput {
         if let Some((next_idx, _, allow_in_no_ansi)) = parse_c1_sequence(bytes, i) {
             if allow_in_no_ansi {
                 if let Ok(seq) = std::str::from_utf8(&bytes[i..next_idx]) {
-                    out.push_str(seq);
+                    push_sanitized_preserved_escape(&mut out, seq, &mut stripped);
                 }
             } else {
                 stripped += 1;
@@ -204,6 +204,19 @@ fn sanitize_passthrough_mode(input: &str) -> AnsiOutput {
         text: out,
         ansi_sequences_stripped: stripped,
         inline_rewrites_collapsed: 0,
+    }
+}
+
+fn push_sanitized_preserved_escape(dest: &mut String, seq: &str, stripped: &mut usize) {
+    for ch in seq.chars() {
+        if is_bidi_control(ch)
+            || matches!(ch, '\u{2028}' | '\u{2029}')
+            || (ch.is_ascii_control() && !matches!(ch, '\x1b' | '\x07'))
+        {
+            *stripped += 1;
+        } else {
+            dest.push(ch);
+        }
     }
 }
 
@@ -250,9 +263,10 @@ pub(crate) fn strip_ansi_with_byte_map(input: &str) -> (String, Vec<usize>) {
     (stripped, byte_map)
 }
 
-/// Strips only invisible/`BiDi`/C0 smuggling characters while replacing ESC/BEL/C1 escape introducers
-/// with single-byte spaces in a byte-mapped view so secrets hidden *inside* OSC hyperlinks or
-/// titles remain visible to [`crate::redact::Redactor`] under `--no-ansi` or `analyze_secrets`.
+/// Strips CSI/2-byte styling escapes and invisible/`BiDi`/C0 smuggling characters while replacing
+/// string-control introducers and terminators (`OSC`, `DCS`, `SOS`, `PM`, `APC`, `BEL`, `ST`) with
+/// single-byte spaces in a byte-mapped view so secrets hidden *inside* OSC hyperlinks or titles
+/// remain visible to [`crate::redact::Redactor`] without gluing CSI parameters onto tokens.
 pub(crate) fn strip_invisible_preserving_osc_with_byte_map(input: &str) -> (String, Vec<usize>) {
     let bytes = input.as_bytes();
     let mut cleaned = String::with_capacity(input.len());
@@ -261,17 +275,46 @@ pub(crate) fn strip_invisible_preserving_osc_with_byte_map(input: &str) -> (Stri
 
     while i < bytes.len() {
         let b = bytes[i];
-        if b == 0x1B || b == 0x07 {
+        if b == 0x07 {
             cleaned.push(' ');
             byte_map.push(i);
             i += 1;
             continue;
         }
-        if b == 0xC2 && i + 1 < bytes.len() && (0x80..=0x9F).contains(&bytes[i + 1]) {
-            cleaned.push(' ');
-            byte_map.push(i);
-            i += 2;
+        if b == 0x1B {
+            if i + 1 < bytes.len()
+                && matches!(bytes[i + 1], b']' | b'P' | b'X' | b'^' | b'_' | b'\\')
+            {
+                cleaned.push(' ');
+                byte_map.push(i);
+                i += 2;
+                continue;
+            }
+            if let Some((next_idx, _, _)) = parse_escape_sequence(bytes, i) {
+                i = next_idx;
+                continue;
+            }
+            i += 1;
             continue;
+        }
+        if b == 0xC2 && i + 1 < bytes.len() && (0x80..=0x9F).contains(&bytes[i + 1]) {
+            match bytes[i + 1] {
+                0x9B => {
+                    let (next_idx, _) = parse_csi_body(bytes, i + 2);
+                    i = next_idx;
+                    continue;
+                }
+                0x90 | 0x98 | 0x9C | 0x9D | 0x9E | 0x9F => {
+                    cleaned.push(' ');
+                    byte_map.push(i);
+                    i += 2;
+                    continue;
+                }
+                _ => {
+                    i += 2;
+                    continue;
+                }
+            }
         }
         let ch = next_char(input, i);
         let ch_len = ch.len_utf8();
@@ -364,7 +407,7 @@ fn process_with_virtual_terminal(input: &str, strip_ansi: bool) -> AnsiOutput {
                 if strip_ansi || !allow_in_no_ansi {
                     ansi_stripped += 1;
                 } else if matches!(action, EscAction::Other) {
-                    // Preserve safe ANSI styling sequence if strip_ansi is false.
+                    // Preserve safe ANSI styling sequence if strip_ansi is false (stripping any embedded BiDi/C0).
                     if let Ok(seq) = std::str::from_utf8(&bytes[i..next_idx]) {
                         prepare_write(
                             &mut lines,
@@ -373,7 +416,11 @@ fn process_with_virtual_terminal(input: &str, strip_ansi: bool) -> AnsiOutput {
                             &mut line_just_erased,
                             &mut rewrites_collapsed,
                         );
-                        lines[cursor_row].push_str(seq);
+                        push_sanitized_preserved_escape(
+                            &mut lines[cursor_row],
+                            seq,
+                            &mut ansi_stripped,
+                        );
                     }
                     i = next_idx;
                     continue;
@@ -413,7 +460,11 @@ fn process_with_virtual_terminal(input: &str, strip_ansi: bool) -> AnsiOutput {
                         &mut line_just_erased,
                         &mut rewrites_collapsed,
                     );
-                    lines[cursor_row].push_str(seq);
+                    push_sanitized_preserved_escape(
+                        &mut lines[cursor_row],
+                        seq,
+                        &mut ansi_stripped,
+                    );
                 }
                 i = next_idx;
                 continue;
@@ -518,9 +569,17 @@ fn process_with_virtual_terminal(input: &str, strip_ansi: bool) -> AnsiOutput {
 
 #[inline]
 fn is_protected_terminal_line(line: &str) -> bool {
-    !line.is_empty()
-        && PROTECTED_TERMINAL_ERROR_RE.is_match(line)
-        && !BENIGN_ZERO_ERROR_RE.is_match(line)
+    if line.is_empty() {
+        return false;
+    }
+    if line.as_bytes().contains(&0x1B) || line.as_bytes().contains(&0xC2) {
+        let stripped = sanitize_terminal_text(line);
+        !stripped.is_empty()
+            && PROTECTED_TERMINAL_ERROR_RE.is_match(&stripped)
+            && !BENIGN_ZERO_ERROR_RE.is_match(&stripped)
+    } else {
+        PROTECTED_TERMINAL_ERROR_RE.is_match(line) && !BENIGN_ZERO_ERROR_RE.is_match(line)
+    }
 }
 
 /// Ensures the active line is cleared if a rewrite was pending before writing new content,
@@ -748,9 +807,26 @@ fn parse_c1_sequence(bytes: &[u8], start: usize) -> Option<(usize, EscAction, bo
     }
 }
 
+/// Detects OSC 52 clipboard sequences regardless of leading zeros (`052;...`), whitespace, or
+/// bare terminators (`\x1b]52\x07`, `\u{009D}052;c;...\u{009C}`).
 #[inline]
 fn is_osc52_payload(body: &[u8]) -> bool {
-    body.starts_with(b"52;") || body == b"52"
+    let mut idx = 0usize;
+    while idx < body.len() && matches!(body[idx], b' ' | b'\t') {
+        idx += 1;
+    }
+    let digit_start = idx;
+    let mut num: u32 = 0;
+    while idx < body.len() && body[idx].is_ascii_digit() {
+        num = num
+            .saturating_mul(10)
+            .saturating_add(u32::from(body[idx] - b'0'));
+        idx += 1;
+    }
+    if idx == digit_start || num != 52 {
+        return false;
+    }
+    idx >= body.len() || matches!(body[idx], b';' | 0x07 | 0x1B | 0xC2)
 }
 
 /// Parses a CSI parameter/intermediate/final body starting right after `ESC [` or `U+009B`.

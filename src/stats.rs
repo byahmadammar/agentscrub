@@ -374,19 +374,19 @@ pub fn format_audit_human(analysis: &crate::pipeline::SecretAnalysis, color: boo
 
     let line_w = sanitized_rows
         .iter()
-        .map(|(l, _, _)| l.len())
+        .map(|(l, _, _)| l.chars().count())
         .max()
         .unwrap_or(4)
         .max(6);
     let rule_w = sanitized_rows
         .iter()
-        .map(|(_, r, _)| r.len())
+        .map(|(_, r, _)| r.chars().count())
         .max()
         .unwrap_or(4)
         .max(18);
     let ph_w = sanitized_rows
         .iter()
-        .map(|(_, _, p)| p.len())
+        .map(|(_, _, p)| p.chars().count())
         .max()
         .unwrap_or(11)
         .max(24);
