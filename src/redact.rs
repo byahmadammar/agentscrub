@@ -68,13 +68,13 @@ static BUILTIN_RULES: LazyLock<Vec<BuiltinRule>> = LazyLock::new(|| {
         // 1. Multi-line PEM, PGP & PuTTY private keys (complete, head-truncated, or tail-truncated)
         (
             "PRIVATE_KEY",
-            r"-----BEGIN (?:[A-Z0-9-]+ )*PRIVATE KEY(?: BLOCK)?-----(?:[\s\S]*?-----END (?:[A-Z0-9-]+ )*PRIVATE KEY(?: BLOCK)?-----|(?:\r?\n|\\r?\\n)(?:[ \t]*(?:[A-Za-z0-9+/=]{16,}|[A-Za-z0-9+/]{2,15}={1,2}|=[A-Za-z0-9+/]{4}|(?:Proc-Type|DEK-Info|Version|Comment|Hash|Charset):[^\r\n\\]+)(?:(?:(?:\r?\n|\\r?\\n)[ \t]*)*(?:\r?\n|\\r?\\n)[ \t]*(?:[A-Za-z0-9+/=]{16,}|[A-Za-z0-9+/]{2,15}={1,2}|=[A-Za-z0-9+/]{4}|(?:Proc-Type|DEK-Info|Version|Comment|Hash|Charset):[^\r\n\\]+))*))",
+            r"-----BEGIN (?:[A-Z0-9-]+ )*PRIVATE KEY(?: BLOCK)?-----(?:[\s\S]*?-----END (?:[A-Z0-9-]+ )*PRIVATE KEY(?: BLOCK)?-----|(?:\r?\n|(?:\\r)?\\n)(?:[ \t]*(?:[A-Za-z0-9+/=]{16,}|[A-Za-z0-9+/]{2,15}={1,2}|=[A-Za-z0-9+/]{4}|(?:Proc-Type|DEK-Info|Version|Comment|Hash|Charset):[^\r\n\\]+)(?:(?:(?:\r?\n|(?:\\r)?\\n)[ \t]*)*(?:\r?\n|(?:\\r)?\\n)[ \t]*(?:[A-Za-z0-9+/=]{16,}|[A-Za-z0-9+/]{2,15}={1,2}|=[A-Za-z0-9+/]{4}|(?:Proc-Type|DEK-Info|Version|Comment|Hash|Charset):[^\r\n\\]+))*))",
             None,
             false,
         ),
         (
             "PRIVATE_KEY",
-            r"(?:[ \t]*(?:[A-Za-z0-9+/=]{16,}|[A-Za-z0-9+/]{2,15}={1,2}|=[A-Za-z0-9+/]{4})(?:\r?\n|\\r?\\n))+(?:[ \t]*[A-Za-z0-9+/=]{2,80}(?:\r?\n|\\r?\\n))?[ \t]*-----END (?:[A-Z0-9-]+ )*PRIVATE KEY(?: BLOCK)?-----",
+            r"(?:[ \t]*(?:[A-Za-z0-9+/=]{16,}|[A-Za-z0-9+/]{2,15}={1,2}|=[A-Za-z0-9+/]{4})(?:\r?\n|(?:\\r)?\\n))+(?:[ \t]*[A-Za-z0-9+/=]{2,80}(?:\r?\n|(?:\\r)?\\n))?[ \t]*-----END (?:[A-Z0-9-]+ )*PRIVATE KEY(?: BLOCK)?-----",
             None,
             false,
         ),

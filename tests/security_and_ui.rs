@@ -718,6 +718,25 @@ Done loading PGP.
     assert!(!pgp_res.output.contains("ABCDEF1234567890"));
     assert!(!pgp_res.output.contains("=aB3d"));
 
+    // JSON-escaped (`\n` and `\r\n`) head-truncated and tail-truncated PEM keys under `--no-entropy`
+    let json_head_pem = r#"{"k":"-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA7p0/example/key/material+1234567890==\nABCDEF1234567890/abcdef/1234567890+xyz=="}"#;
+    let json_tail_pem = r#"{"k":"MIIEowIBAAKCAQEA7p0/example/key/material+1234567890==\nABCDEF1234567890/abcdef/1234567890+xyz==\n9xK2==\n-----END RSA PRIVATE KEY-----"}"#;
+    let json_crlf_head_pgp = r#"{"k":"-----BEGIN PGP PRIVATE KEY BLOCK-----\r\nVersion: GnuPG v2\r\n\r\nlQdGBF9xK2mP7vQ4wL8nR1zB5cT3yF6hJ0dG8sA4eU1234567890abcdefghijkl\r\n=aB3d"}"#;
+
+    let j_head_res = no_entropy.scrub(json_head_pem);
+    assert_eq!(j_head_res.output, r#"{"k":"[REDACTED:PRIVATE_KEY]"}"#);
+    assert!(!j_head_res.output.contains("MIIEowIB"));
+    assert!(!j_head_res.output.contains("ABCDEF1234567890"));
+
+    let j_tail_res = no_entropy.scrub(json_tail_pem);
+    assert_eq!(j_tail_res.output, r#"{"k":"[REDACTED:PRIVATE_KEY]"}"#);
+    assert!(!j_tail_res.output.contains("MIIEowIB"));
+    assert!(!j_tail_res.output.contains("9xK2=="));
+
+    let j_pgp_res = no_entropy.scrub(json_crlf_head_pgp);
+    assert_eq!(j_pgp_res.output, r#"{"k":"[REDACTED:PRIVATE_KEY]"}"#);
+    assert!(!j_pgp_res.output.contains("lQdGBF9xK2mP"));
+
     // 3. Plain 256-color SGR must never glue `208m` onto CamelCase identifiers or corrupt ANSI
     let sgr_camel = "\x1b[38;5;208mQuartzJobSchedulingFrameworkBuilderXYZ\x1b[0m\n";
     let sgr_with_osc = "\x1b]8;;https://docs.example.com\x07link\x1b]8;;\x07 \x1b[38;5;208mQuartzJobSchedulingFrameworkBuilderXYZ\x1b[0m\n";
