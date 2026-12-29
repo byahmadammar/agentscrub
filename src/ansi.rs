@@ -1,34 +1,122 @@
-//! ANSI escape sequence stripping and virtual terminal overwrite resolution.
+//! ANSI escape sequence stripping, `BiDi`/C1 terminal-hijack defense, and virtual terminal overwrite resolution.
 //!
 //! This module processes raw terminal output in a single UTF-8-safe pass:
-//! - Strips CSI (`ESC [`), OSC (`ESC ]`), DCS (`ESC P`), SOS/PM/APC, 2-byte `ESC` sequences,
-//!   and 8-bit C1 CSI (`U+009B`).
+//! - Strips 7-bit CSI (`ESC [`), OSC (`ESC ]`), DCS (`ESC P`), SOS/PM/APC, 2-byte `ESC` sequences,
+//!   all 8-bit C1 control sequences (`U+0080..=U+009F`, including `U+009B` CSI, `U+009D` OSC 52,
+//!   `U+0090` DCS, and `U+009F` APC), and Unicode `BiDi` Trojan-Source overrides
+//!   (`U+202A..=U+202E`, `U+2066..=U+2069`, `U+200E..=U+200F`, `U+061C`).
 //! - Optionally interprets carriage-return (`\r`) line rewrites, backspace (`\x08`),
 //!   line/screen erasures (`CSI K`, `CSI J`), and cursor-up redraws (`CSI <n> A` / `CSI <n> F`)
-//!   used by interactive progress bars and spinners (`cargo`, `docker`, `npm`, `indicatif`, `vitest`).
+//!   used by interactive progress bars and spinners (`cargo`, `docker`, `npm`, `indicatif`, `vitest`),
+//!   while protecting critical error/panic/failure lines from `\r` or cursor-up log-spoofing erasure.
+
+use regex::Regex;
+use std::sync::LazyLock;
 
 /// Maximum number of lines a cursor-up sequence can rewind to collapse multi-line redraws.
 const MAX_CURSOR_UP_WINDOW: usize = 32;
+
+static PROTECTED_TERMINAL_ERROR_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)\b(error|fatal|panic|panicked|traceback|exception|segmentation\s+fault|assert(?:ion)?\s+failed)\b|error\[E\d+\]|^\s*FAILED\b",
+    )
+    .expect("valid terminal error guard regex")
+});
+
+static BENIGN_ZERO_ERROR_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(?:no|0|zero|without)\s+errors?\b").expect("valid benign zero error regex")
+});
 
 /// Output of the ANSI stripping and inline terminal normalization stage.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AnsiOutput {
     /// Normalized UTF-8 text with ANSI codes stripped and inline overwrites resolved.
     pub text: String,
-    /// Number of ANSI/terminal escape sequences stripped.
+    /// Number of ANSI/C1/`BiDi` terminal control sequences stripped.
     pub ansi_sequences_stripped: usize,
     /// Number of inline `\r` / cursor-up / erase line rewrites collapsed.
     pub inline_rewrites_collapsed: usize,
 }
 
-/// Strips ANSI sequences and optionally collapses terminal line rewrites.
+/// Returns `true` if `ch` is a Unicode `BiDi` Trojan-Source override, isolate, or directional mark
+/// (`U+202A..=U+202E`, `U+2066..=U+2069`, `U+200E..=U+200F`, `U+061C`).
+#[inline]
+pub fn is_bidi_control(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{200E}'
+            | '\u{200F}'
+            | '\u{061C}'
+    )
+}
+
+/// Returns `true` if `ch` is a `BiDi` control or zero-width/invisible Unicode format character
+/// capable of smuggling secrets past regex or token-boundary scanners.
+#[inline]
+pub fn is_invisible_smuggling_char(ch: char) -> bool {
+    is_bidi_control(ch)
+        || matches!(
+            ch,
+            '\u{00AD}'
+                | '\u{034F}'
+                | '\u{180E}'
+                | '\u{200B}'..='\u{200D}'
+                | '\u{2060}'..='\u{2064}'
+                | '\u{FE00}'..='\u{FE0F}'
+                | '\u{FEFF}'
+        )
+}
+
+/// Sanitizes untrusted text (such as error diagnostics, file paths, or rule labels) for safe
+/// terminal or JSON-RPC error emission by stripping all 7-bit/8-bit ANSI/C1 sequences, `BiDi`
+/// overrides, `\r`, and control characters.
+pub fn sanitize_terminal_text(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        if bytes[i] == 0x1B {
+            if let Some((next_idx, _, _)) = parse_escape_sequence(bytes, i) {
+                i = next_idx;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if let Some((next_idx, _, _)) = parse_c1_sequence(bytes, i) {
+            i = next_idx;
+            continue;
+        }
+        if bytes[i] == b'\r' {
+            if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+                out.push('\n');
+                i += 2;
+            } else {
+                out.push(' ');
+                i += 1;
+            }
+            continue;
+        }
+        let ch = next_char(input, i);
+        let ch_len = ch.len_utf8();
+        if matches!(ch, '\u{2028}' | '\u{2029}') {
+            out.push(' ');
+        } else if (ch == '\n' || ch == '\t' || !ch.is_control()) && !is_bidi_control(ch) {
+            out.push(ch);
+        }
+        i += ch_len;
+    }
+
+    out
+}
+
+/// Strips ANSI/C1/`BiDi` sequences and optionally collapses terminal line rewrites.
 pub fn process_ansi(input: &str, strip_ansi: bool, collapse_inline_rewrites: bool) -> AnsiOutput {
     if !strip_ansi && !collapse_inline_rewrites {
-        return AnsiOutput {
-            text: input.to_string(),
-            ansi_sequences_stripped: 0,
-            inline_rewrites_collapsed: 0,
-        };
+        return sanitize_passthrough_mode(input);
     }
 
     if !collapse_inline_rewrites {
@@ -38,12 +126,107 @@ pub fn process_ansi(input: &str, strip_ansi: bool, collapse_inline_rewrites: boo
     process_with_virtual_terminal(input, strip_ansi)
 }
 
-/// Strips ANSI/C1 escape sequences while returning a byte-offset map from each byte in the
-/// stripped output back to its exact byte index in `input`.
+/// Minimal safety pass when both `strip_ansi` and `collapse_inline_rewrites` are disabled
+/// (`--preset redact-only` or `--no-ansi --no-progress`): preserves SGR/CSI styling while
+/// stripping `BiDi` Trojan-Source overrides, OSC 52 / DCS / APC terminal hijacks, and neutralizing
+/// bare `\r` carriage-return log spoofing into `\n`.
+fn sanitize_passthrough_mode(input: &str) -> AnsiOutput {
+    let bytes = input.as_bytes();
+    let needs_pass = bytes.iter().any(|&b| {
+        b == b'\r'
+            || b == 0x1B
+            || b == 0xC2
+            || b == 0xD8
+            || b == 0xE2
+            || (b < 0x20 && b != b'\n' && b != b'\t')
+            || b == 0x7F
+    });
+    if !needs_pass {
+        return AnsiOutput {
+            text: input.to_string(),
+            ansi_sequences_stripped: 0,
+            inline_rewrites_collapsed: 0,
+        };
+    }
+
+    let mut out = String::with_capacity(input.len());
+    let mut stripped = 0usize;
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == 0x1B {
+            if let Some((next_idx, _, allow_in_no_ansi)) = parse_escape_sequence(bytes, i) {
+                if allow_in_no_ansi {
+                    if let Ok(seq) = std::str::from_utf8(&bytes[i..next_idx]) {
+                        push_sanitized_preserved_escape(&mut out, seq, &mut stripped);
+                    }
+                } else {
+                    stripped += 1;
+                }
+                i = next_idx;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if let Some((next_idx, _, allow_in_no_ansi)) = parse_c1_sequence(bytes, i) {
+            if allow_in_no_ansi {
+                if let Ok(seq) = std::str::from_utf8(&bytes[i..next_idx]) {
+                    push_sanitized_preserved_escape(&mut out, seq, &mut stripped);
+                }
+            } else {
+                stripped += 1;
+            }
+            i = next_idx;
+            continue;
+        }
+        if b == b'\r' {
+            out.push('\n');
+            if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        let ch = next_char(input, i);
+        let ch_len = ch.len_utf8();
+        if is_bidi_control(ch) {
+            stripped += 1;
+        } else if is_printable_or_whitespace(ch) {
+            out.push(ch);
+        }
+        i += ch_len;
+    }
+
+    AnsiOutput {
+        text: out,
+        ansi_sequences_stripped: stripped,
+        inline_rewrites_collapsed: 0,
+    }
+}
+
+fn push_sanitized_preserved_escape(dest: &mut String, seq: &str, stripped: &mut usize) {
+    for ch in seq.chars() {
+        if is_bidi_control(ch)
+            || matches!(ch, '\u{2028}' | '\u{2029}')
+            || (ch.is_ascii_control() && !matches!(ch, '\x1b' | '\x07'))
+        {
+            *stripped += 1;
+        } else {
+            dest.push(ch);
+        }
+    }
+}
+
+/// Strips 7-bit/8-bit ANSI/C1 escape sequences, `BiDi` controls, zero-width smuggling characters,
+/// and stray C0/NUL bytes while returning a byte-offset map from each byte in the stripped output
+/// back to its exact byte index in `input`.
 ///
-/// Unlike [`strip_ansi_only`], this preserves all non-escape bytes verbatim (including `\r`, `\n`,
-/// and multi-byte UTF-8 sequences) so byte spans matched on the stripped view map cleanly onto
-/// valid UTF-8 character boundaries in `input`.
+/// Used by [`crate::redact::Redactor`] so secrets split by ANSI styling, C1 controls, `BiDi`
+/// overrides, zero-width spaces, or NUL bytes are detected seamlessly and mapped back onto valid
+/// UTF-8 character boundaries in `input`.
 pub(crate) fn strip_ansi_with_byte_map(input: &str) -> (String, Vec<usize>) {
     let bytes = input.as_bytes();
     let mut stripped = String::with_capacity(input.len());
@@ -52,21 +235,24 @@ pub(crate) fn strip_ansi_with_byte_map(input: &str) -> (String, Vec<usize>) {
 
     while i < bytes.len() {
         if bytes[i] == 0x1B {
-            if let Some((next_idx, _)) = parse_escape_sequence(bytes, i) {
+            if let Some((next_idx, _, _)) = parse_escape_sequence(bytes, i) {
                 i = next_idx;
                 continue;
             }
             i += 1;
             continue;
         }
-        // 8-bit C1 CSI encoded in UTF-8 as 0xC2 0x9B (U+009B)
-        if bytes[i] == 0xC2 && i + 1 < bytes.len() && bytes[i + 1] == 0x9B {
-            let (next_idx, _) = parse_csi_body(bytes, i + 2);
+        if let Some((next_idx, _, _)) = parse_c1_sequence(bytes, i) {
             i = next_idx;
             continue;
         }
         let ch = next_char(input, i);
         let ch_len = ch.len_utf8();
+        if is_invisible_smuggling_char(ch) || (ch.is_control() && !matches!(ch, '\n' | '\r' | '\t'))
+        {
+            i += ch_len;
+            continue;
+        }
         stripped.push(ch);
         for offset in 0..ch_len {
             byte_map.push(i + offset);
@@ -77,7 +263,77 @@ pub(crate) fn strip_ansi_with_byte_map(input: &str) -> (String, Vec<usize>) {
     (stripped, byte_map)
 }
 
-/// Fast single-pass ANSI stripper when inline rewrite collapsing is disabled.
+/// Strips CSI/2-byte styling escapes and invisible/`BiDi`/C0 smuggling characters while replacing
+/// string-control introducers and terminators (`OSC`, `DCS`, `SOS`, `PM`, `APC`, `BEL`, `ST`) with
+/// single-byte spaces in a byte-mapped view so secrets hidden *inside* OSC hyperlinks or titles
+/// remain visible to [`crate::redact::Redactor`] without gluing CSI parameters onto tokens.
+pub(crate) fn strip_invisible_preserving_osc_with_byte_map(input: &str) -> (String, Vec<usize>) {
+    let bytes = input.as_bytes();
+    let mut cleaned = String::with_capacity(input.len());
+    let mut byte_map = Vec::with_capacity(input.len());
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == 0x07 {
+            cleaned.push(' ');
+            byte_map.push(i);
+            i += 1;
+            continue;
+        }
+        if b == 0x1B {
+            if i + 1 < bytes.len()
+                && matches!(bytes[i + 1], b']' | b'P' | b'X' | b'^' | b'_' | b'\\')
+            {
+                cleaned.push(' ');
+                byte_map.push(i);
+                i += 2;
+                continue;
+            }
+            if let Some((next_idx, _, _)) = parse_escape_sequence(bytes, i) {
+                i = next_idx;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if b == 0xC2 && i + 1 < bytes.len() && (0x80..=0x9F).contains(&bytes[i + 1]) {
+            match bytes[i + 1] {
+                0x9B => {
+                    let (next_idx, _) = parse_csi_body(bytes, i + 2);
+                    i = next_idx;
+                    continue;
+                }
+                0x90 | 0x98 | 0x9C | 0x9D | 0x9E | 0x9F => {
+                    cleaned.push(' ');
+                    byte_map.push(i);
+                    i += 2;
+                    continue;
+                }
+                _ => {
+                    i += 2;
+                    continue;
+                }
+            }
+        }
+        let ch = next_char(input, i);
+        let ch_len = ch.len_utf8();
+        if is_invisible_smuggling_char(ch) || (ch.is_control() && !matches!(ch, '\n' | '\r' | '\t'))
+        {
+            i += ch_len;
+            continue;
+        }
+        cleaned.push(ch);
+        for offset in 0..ch_len {
+            byte_map.push(i + offset);
+        }
+        i += ch_len;
+    }
+
+    (cleaned, byte_map)
+}
+
+/// Fast single-pass ANSI/C1/`BiDi` stripper when inline rewrite collapsing is disabled.
 fn strip_ansi_only(input: &str) -> AnsiOutput {
     let bytes = input.as_bytes();
     let mut out = String::with_capacity(input.len());
@@ -86,22 +342,21 @@ fn strip_ansi_only(input: &str) -> AnsiOutput {
 
     while i < bytes.len() {
         if bytes[i] == 0x1B {
-            if let Some((next_idx, _)) = parse_escape_sequence(bytes, i) {
+            if let Some((next_idx, _, _)) = parse_escape_sequence(bytes, i) {
                 stripped += 1;
                 i = next_idx;
                 continue;
             }
+            stripped += 1;
             i += 1;
             continue;
         }
-        // 8-bit C1 CSI encoded in UTF-8 as 0xC2 0x9B (U+009B)
-        if bytes[i] == 0xC2 && i + 1 < bytes.len() && bytes[i + 1] == 0x9B {
-            let (next_idx, _) = parse_csi_body(bytes, i + 2);
+        if let Some((next_idx, _, _)) = parse_c1_sequence(bytes, i) {
             stripped += 1;
             i = next_idx;
             continue;
         }
-        // Normalize CRLF to LF
+        // Normalize CRLF and bare CR to LF so bare CR cannot hide pre-CR text in terminals.
         if bytes[i] == b'\r' {
             if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
                 out.push('\n');
@@ -112,10 +367,12 @@ fn strip_ansi_only(input: &str) -> AnsiOutput {
             }
             continue;
         }
-        // Copy UTF-8 character safely, skipping stray NUL/non-printable control chars
+        // Copy UTF-8 character safely, skipping BiDi overrides and stray NUL/C0 control chars.
         let ch = next_char(input, i);
         let ch_len = ch.len_utf8();
-        if is_printable_or_whitespace(ch) {
+        if is_bidi_control(ch) {
+            stripped += 1;
+        } else if is_printable_or_whitespace(ch) {
             out.push(ch);
         }
         i += ch_len;
@@ -129,7 +386,8 @@ fn strip_ansi_only(input: &str) -> AnsiOutput {
 }
 
 /// Processes input through a lightweight virtual line buffer that resolves `\r` overwrites,
-/// backspaces, clear-line/clear-display commands, and cursor-up multi-line progress redraws.
+/// backspaces, clear-line/clear-display commands, and cursor-up multi-line progress redraws
+/// while protecting critical error lines from overwrite spoofing.
 fn process_with_virtual_terminal(input: &str, strip_ansi: bool) -> AnsiOutput {
     let bytes = input.as_bytes();
     let mut lines: Vec<String> = vec![String::new()];
@@ -143,22 +401,26 @@ fn process_with_virtual_terminal(input: &str, strip_ansi: bool) -> AnsiOutput {
     while i < bytes.len() {
         let b = bytes[i];
 
-        // ESC sequence
+        // 7-bit ESC sequence
         if b == 0x1B {
-            if let Some((next_idx, action)) = parse_escape_sequence(bytes, i) {
-                if strip_ansi {
+            if let Some((next_idx, action, allow_in_no_ansi)) = parse_escape_sequence(bytes, i) {
+                if strip_ansi || !allow_in_no_ansi {
                     ansi_stripped += 1;
                 } else if matches!(action, EscAction::Other) {
-                    // Preserve raw ANSI styling sequence if strip_ansi is false.
+                    // Preserve safe ANSI styling sequence if strip_ansi is false (stripping any embedded BiDi/C0).
                     if let Ok(seq) = std::str::from_utf8(&bytes[i..next_idx]) {
                         prepare_write(
                             &mut lines,
-                            cursor_row,
+                            &mut cursor_row,
                             &mut rewriting_line,
                             &mut line_just_erased,
                             &mut rewrites_collapsed,
                         );
-                        lines[cursor_row].push_str(seq);
+                        push_sanitized_preserved_escape(
+                            &mut lines[cursor_row],
+                            seq,
+                            &mut ansi_stripped,
+                        );
                     }
                     i = next_idx;
                     continue;
@@ -178,25 +440,31 @@ fn process_with_virtual_terminal(input: &str, strip_ansi: bool) -> AnsiOutput {
                 i = next_idx;
                 continue;
             }
+            if strip_ansi {
+                ansi_stripped += 1;
+            }
             i += 1;
             continue;
         }
 
-        // UTF-8 C1 CSI (U+009B -> 0xC2 0x9B)
-        if b == 0xC2 && i + 1 < bytes.len() && bytes[i + 1] == 0x9B {
-            let (next_idx, action) = parse_csi_body(bytes, i + 2);
-            if strip_ansi {
+        // 8-bit UTF-8 C1 control sequence (U+0080..=U+009F -> 0xC2 0x80..=0x9F)
+        if let Some((next_idx, action, allow_in_no_ansi)) = parse_c1_sequence(bytes, i) {
+            if strip_ansi || !allow_in_no_ansi {
                 ansi_stripped += 1;
             } else if matches!(action, EscAction::Other) {
                 if let Ok(seq) = std::str::from_utf8(&bytes[i..next_idx]) {
                     prepare_write(
                         &mut lines,
-                        cursor_row,
+                        &mut cursor_row,
                         &mut rewriting_line,
                         &mut line_just_erased,
                         &mut rewrites_collapsed,
                     );
-                    lines[cursor_row].push_str(seq);
+                    push_sanitized_preserved_escape(
+                        &mut lines[cursor_row],
+                        seq,
+                        &mut ansi_stripped,
+                    );
                 }
                 i = next_idx;
                 continue;
@@ -246,9 +514,9 @@ fn process_with_virtual_terminal(input: &str, strip_ansi: bool) -> AnsiOutput {
             continue;
         }
 
-        // Backspace (0x08)
+        // Backspace (0x08): never allow backspace floods to erase a protected error line
         if b == 0x08 {
-            if !rewriting_line {
+            if !rewriting_line && !is_protected_terminal_line(&lines[cursor_row]) {
                 lines[cursor_row].pop();
             }
             i += 1;
@@ -258,10 +526,12 @@ fn process_with_virtual_terminal(input: &str, strip_ansi: bool) -> AnsiOutput {
         // Regular UTF-8 character
         let ch = next_char(input, i);
         let ch_len = ch.len_utf8();
-        if is_printable_or_whitespace(ch) {
+        if is_bidi_control(ch) {
+            ansi_stripped += 1;
+        } else if is_printable_or_whitespace(ch) {
             prepare_write(
                 &mut lines,
-                cursor_row,
+                &mut cursor_row,
                 &mut rewriting_line,
                 &mut line_just_erased,
                 &mut rewrites_collapsed,
@@ -297,18 +567,46 @@ fn process_with_virtual_terminal(input: &str, strip_ansi: bool) -> AnsiOutput {
     }
 }
 
-/// Ensures the active line is cleared if a rewrite was pending before writing new content.
+#[inline]
+fn is_protected_terminal_line(line: &str) -> bool {
+    if line.is_empty() {
+        return false;
+    }
+    if line.as_bytes().contains(&0x1B) || line.as_bytes().contains(&0xC2) {
+        let stripped = sanitize_terminal_text(line);
+        !stripped.is_empty()
+            && PROTECTED_TERMINAL_ERROR_RE.is_match(&stripped)
+            && !BENIGN_ZERO_ERROR_RE.is_match(&stripped)
+    } else {
+        PROTECTED_TERMINAL_ERROR_RE.is_match(line) && !BENIGN_ZERO_ERROR_RE.is_match(line)
+    }
+}
+
+/// Ensures the active line is cleared if a rewrite was pending before writing new content,
+/// unless the active line contains a protected error/diagnostic (preventing `\r` log spoofing).
 fn prepare_write(
-    lines: &mut [String],
-    cursor_row: usize,
+    lines: &mut Vec<String>,
+    cursor_row: &mut usize,
     rewriting_line: &mut bool,
     line_just_erased: &mut bool,
     rewrites_collapsed: &mut usize,
 ) {
     if *rewriting_line {
-        if !lines[cursor_row].is_empty() {
-            lines[cursor_row].clear();
-            *rewrites_collapsed += 1;
+        if !lines[*cursor_row].is_empty() {
+            if is_protected_terminal_line(&lines[*cursor_row]) {
+                *cursor_row += 1;
+                if *cursor_row >= lines.len() {
+                    lines.push(String::new());
+                } else if is_protected_terminal_line(&lines[*cursor_row]) {
+                    lines.insert(*cursor_row, String::new());
+                } else if !lines[*cursor_row].is_empty() {
+                    lines[*cursor_row].clear();
+                    *rewrites_collapsed += 1;
+                }
+            } else {
+                lines[*cursor_row].clear();
+                *rewrites_collapsed += 1;
+            }
         }
         *rewriting_line = false;
     }
@@ -394,6 +692,10 @@ fn apply_esc_action(
         EscAction::EraseLine { full } => {
             if full || *rewriting_line {
                 if !lines[*cursor_row].is_empty() {
+                    if is_protected_terminal_line(&lines[*cursor_row]) {
+                        *rewriting_line = true;
+                        return;
+                    }
                     lines[*cursor_row].clear();
                     *rewrites_collapsed += 1;
                     *line_just_erased = true;
@@ -402,44 +704,58 @@ fn apply_esc_action(
             }
         }
         EscAction::EraseToEndOfDisplay => {
-            if *rewriting_line && !lines[*cursor_row].is_empty() {
+            let current_protected = is_protected_terminal_line(&lines[*cursor_row]);
+            if *rewriting_line && !lines[*cursor_row].is_empty() && !current_protected {
                 lines[*cursor_row].clear();
                 *rewrites_collapsed += 1;
                 *line_just_erased = true;
             }
             if *cursor_row + 1 < lines.len() {
-                let removed = lines
-                    .drain((*cursor_row + 1)..)
-                    .filter(|l| !l.is_empty())
-                    .count();
-                *rewrites_collapsed += removed;
+                let mut kept_protected = Vec::new();
+                for tail_line in lines.drain((*cursor_row + 1)..) {
+                    if is_protected_terminal_line(&tail_line) {
+                        kept_protected.push(tail_line);
+                    } else if !tail_line.is_empty() {
+                        *rewrites_collapsed += 1;
+                    }
+                }
+                lines.extend(kept_protected);
             }
-            *rewriting_line = false;
+            *rewriting_line = current_protected;
         }
         EscAction::Other => {}
     }
 }
 
-/// Parses an ANSI escape sequence starting at `bytes[start] == 0x1B`.
-/// Returns `(next_index, EscAction)` if a valid escape sequence was consumed.
-fn parse_escape_sequence(bytes: &[u8], start: usize) -> Option<(usize, EscAction)> {
+/// Parses a 7-bit ANSI escape sequence starting at `bytes[start] == 0x1B`.
+/// Returns `(next_index, EscAction, allow_in_no_ansi)` if a valid escape sequence was consumed.
+///
+/// `allow_in_no_ansi` is `false` for dangerous clipboard/device-control sequences (`OSC 52`,
+/// `DCS`, `SOS`, `PM`, `APC`) so terminal-hijack payloads are stripped even when `--no-ansi`
+/// or `--preset redact-only` is active.
+fn parse_escape_sequence(bytes: &[u8], start: usize) -> Option<(usize, EscAction, bool)> {
     let next = start + 1;
     if next >= bytes.len() {
-        return Some((next, EscAction::Other));
+        return Some((next, EscAction::Other, false));
     }
 
     match bytes[next] {
         // CSI: ESC [
-        b'[' => Some(parse_csi_body(bytes, next + 1)),
+        b'[' => {
+            let (end_idx, action) = parse_csi_body(bytes, next + 1);
+            Some((end_idx, action, true))
+        }
         // OSC: ESC ] ... (BEL | ST)
-        b']' => Some((
-            skip_string_terminated(bytes, next + 1, true),
-            EscAction::Other,
-        )),
+        b']' => {
+            let end_idx = skip_string_terminated(bytes, next + 1, true);
+            let is_osc52 = is_osc52_payload(&bytes[next + 1..end_idx]);
+            Some((end_idx, EscAction::Other, !is_osc52))
+        }
         // DCS (P), SOS (X), PM (^), APC (_) ... ST
         b'P' | b'X' | b'^' | b'_' => Some((
             skip_string_terminated(bytes, next + 1, false),
             EscAction::Other,
+            false,
         )),
         // nF / Charset designators: ESC ( <x>, ESC ) <x>, ESC # <x>, etc.
         0x20..=0x2F => {
@@ -450,12 +766,67 @@ fn parse_escape_sequence(bytes: &[u8], start: usize) -> Option<(usize, EscAction
             if idx < bytes.len() && (0x30..=0x7E).contains(&bytes[idx]) {
                 idx += 1;
             }
-            Some((idx, EscAction::Other))
+            Some((idx, EscAction::Other, true))
         }
         // Standard 2-byte ESC sequence (e.g., ESC 7, ESC 8, ESC =, ESC >, ESC c, ESC M)
-        0x30..=0x7E => Some((next + 1, EscAction::Other)),
+        0x30..=0x7E => Some((next + 1, EscAction::Other, true)),
         _ => None,
     }
+}
+
+/// Parses an 8-bit UTF-8 C1 control sequence (`U+0080..=U+009F`, encoded as `0xC2 0x80..=0x9F`).
+/// Returns `(next_index, EscAction, allow_in_no_ansi)`.
+fn parse_c1_sequence(bytes: &[u8], start: usize) -> Option<(usize, EscAction, bool)> {
+    if bytes[start] != 0xC2 || start + 1 >= bytes.len() {
+        return None;
+    }
+    let c1 = bytes[start + 1];
+    if !(0x80..=0x9F).contains(&c1) {
+        return None;
+    }
+    match c1 {
+        // C1 CSI (U+009B)
+        0x9B => {
+            let (end_idx, action) = parse_csi_body(bytes, start + 2);
+            Some((end_idx, action, true))
+        }
+        // C1 OSC (U+009D, including OSC 52 clipboard hijacks and OSC 8 hyperlinks)
+        0x9D => {
+            let end_idx = skip_string_terminated(bytes, start + 2, true);
+            let is_osc52 = is_osc52_payload(&bytes[start + 2..end_idx]);
+            Some((end_idx, EscAction::Other, !is_osc52))
+        }
+        // C1 DCS (0x90), SOS (0x98), PM (0x9E), APC (0x9F)
+        0x90 | 0x98 | 0x9E | 0x9F => Some((
+            skip_string_terminated(bytes, start + 2, false),
+            EscAction::Other,
+            false,
+        )),
+        // Other standalone 8-bit C1 controls (IND, NEL, RI, SS2, SS3, stray ST, etc.)
+        _ => Some((start + 2, EscAction::Other, false)),
+    }
+}
+
+/// Detects OSC 52 clipboard sequences regardless of leading zeros (`052;...`), whitespace, or
+/// bare terminators (`\x1b]52\x07`, `\u{009D}052;c;...\u{009C}`).
+#[inline]
+fn is_osc52_payload(body: &[u8]) -> bool {
+    let mut idx = 0usize;
+    while idx < body.len() && matches!(body[idx], b' ' | b'\t') {
+        idx += 1;
+    }
+    let digit_start = idx;
+    let mut num: u32 = 0;
+    while idx < body.len() && body[idx].is_ascii_digit() {
+        num = num
+            .saturating_mul(10)
+            .saturating_add(u32::from(body[idx] - b'0'));
+        idx += 1;
+    }
+    if idx == digit_start || num != 52 {
+        return false;
+    }
+    idx >= body.len() || matches!(body[idx], b';' | 0x07 | 0x1B | 0xC2)
 }
 
 /// Parses a CSI parameter/intermediate/final body starting right after `ESC [` or `U+009B`.
@@ -533,21 +904,32 @@ fn parse_first_csi_param(params: &[u8]) -> Option<usize> {
     saw_digit.then_some(val)
 }
 
-/// Skips an OSC/DCS/APC string until ST (`ESC \`), optional BEL (`\x07`), or UTF-8 C1 ST (`0xC2 0x9C`).
+/// Skips an OSC/DCS/SOS/PM/APC string until ST (`ESC \`), optional BEL (`\x07`), or UTF-8 C1 ST
+/// (`0xC2 0x9C`), aborting safely at `\r`, `\n`, or non-ST escape starts so malformed/unterminated
+/// sequences cannot swallow subsequent lines or `\r`-delimited error diagnostics.
 fn skip_string_terminated(bytes: &[u8], mut idx: usize, allow_bel: bool) -> usize {
     while idx < bytes.len() {
         let b = bytes[idx];
         if allow_bel && b == 0x07 {
             return idx + 1;
         }
-        if b == 0x1B && idx + 1 < bytes.len() && bytes[idx + 1] == b'\\' {
-            return idx + 2;
+        if b == 0x1B {
+            if idx + 1 < bytes.len() && bytes[idx + 1] == b'\\' {
+                return idx + 2;
+            }
+            // ECMA-48: non-ST ESC aborts the unterminated control string so the new ESC is parsed.
+            return idx;
         }
-        if b == 0xC2 && idx + 1 < bytes.len() && bytes[idx + 1] == 0x9C {
-            return idx + 2;
+        if b == 0xC2 && idx + 1 < bytes.len() {
+            if bytes[idx + 1] == 0x9C {
+                return idx + 2;
+            }
+            if (0x80..=0x9F).contains(&bytes[idx + 1]) {
+                return idx;
+            }
         }
-        // Guard against malformed unterminated OSC/DCS spanning across newlines in broken logs
-        if b == b'\n' {
+        // Guard against malformed unterminated OSC/DCS spanning across CR or LF boundaries.
+        if b == b'\n' || b == b'\r' {
             return idx;
         }
         idx += 1;
@@ -562,7 +944,7 @@ fn next_char(s: &str, byte_idx: usize) -> char {
 
 #[inline]
 fn is_printable_or_whitespace(ch: char) -> bool {
-    ch == '\t' || ch == '\n' || (!ch.is_control())
+    (ch == '\t' || ch == '\n' || !ch.is_control()) && !is_bidi_control(ch)
 }
 
 #[cfg(test)]

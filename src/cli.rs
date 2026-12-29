@@ -12,13 +12,22 @@ use std::sync::mpsc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+const CLI_AFTER_HELP: &str = "\
+Examples:
+  cargo test --color=always 2>&1 | agentscrub --stats
+  agentscrub exec --stats -- pytest -vv
+  agentscrub build.log -o clean.log --preset aggressive --max-lines 150
+  agentscrub audit --fail-on-secrets transcript.log
+  agentscrub mcp --allow-root .";
+
 /// Cross-platform coding-agent log compressor and secret redactor.
 #[derive(Debug, Parser)]
 #[command(
     name = "agentscrub",
     version,
     about = "Compress and redact noisy coding-agent terminal logs (CLI + optional MCP stdio server).",
-    long_about = "AgentScrub cleans noisy coding-agent terminal logs by stripping ANSI codes, collapsing progress bars and spinners, deduplicating repeated lines while preserving error context, redacting API keys/tokens/secrets with regex + Shannon entropy rules, and reporting estimated LLM tokens saved."
+    long_about = "AgentScrub cleans noisy coding-agent terminal logs by stripping ANSI/C1/BiDi controls, collapsing progress bars and spinners, deduplicating repeated lines while preserving error context, redacting API keys/tokens/secrets with regex + Shannon entropy rules, and reporting estimated LLM tokens saved.",
+    after_help = CLI_AFTER_HELP
 )]
 pub struct Cli {
     /// Optional subcommand (`exec`, `audit`, or `mcp` when built with the `mcp` feature).
@@ -166,83 +175,130 @@ impl From<CliTokenEstimator> for TokenEstimatorMode {
 #[allow(clippy::struct_excessive_bools)]
 pub struct ScrubArgs {
     /// Scrubbing preset (`default`, `aggressive`, `conservative`, `redact-only`).
-    #[arg(short, long, value_enum, default_value_t = CliPreset::Default, global = true)]
+    #[arg(
+        short,
+        long,
+        value_enum,
+        default_value_t = CliPreset::Default,
+        global = true,
+        help_heading = "Compression & Context"
+    )]
     pub preset: CliPreset,
 
     /// Write scrubbed output to a file instead of stdout.
-    #[arg(short, long, value_name = "PATH", global = true)]
+    #[arg(
+        short,
+        long,
+        value_name = "PATH",
+        global = true,
+        help_heading = "Output & Reporting"
+    )]
     pub output: Option<PathBuf>,
 
-    /// Print a human-readable token & redaction report to stderr.
-    #[arg(short, long, global = true)]
+    /// Print a tabular token-savings and redaction report to stderr.
+    #[arg(short, long, global = true, help_heading = "Output & Reporting")]
     pub stats: bool,
 
     /// Print machine-readable JSON stats to stderr (keeps stdout clean for piping).
-    #[arg(long, global = true)]
+    #[arg(long, global = true, help_heading = "Output & Reporting")]
     pub stats_json: bool,
 
     /// Emit a single JSON object `{ "output", "stats", "findings" }` to stdout.
-    #[arg(long, global = true)]
+    #[arg(long, global = true, help_heading = "Output & Reporting")]
     pub json: bool,
 
     /// Append a compact one-line `[AgentScrub: ...]` savings footer to scrubbed output.
-    #[arg(long, global = true)]
+    #[arg(long, global = true, help_heading = "Output & Reporting")]
     pub summary_footer: bool,
 
+    /// Disable ANSI color accents in reports and diagnostics (also honors `NO_COLOR`).
+    #[arg(long, global = true, help_heading = "Output & Reporting")]
+    pub no_color: bool,
+
     /// Disable ANSI escape sequence stripping.
-    #[arg(long, global = true)]
+    #[arg(long, global = true, help_heading = "Compression & Context")]
     pub no_ansi: bool,
 
     /// Disable progress-bar and spinner collapsing.
-    #[arg(long, global = true)]
+    #[arg(long, global = true, help_heading = "Compression & Context")]
     pub no_progress: bool,
 
     /// Disable line deduplication.
-    #[arg(long, global = true)]
+    #[arg(long, global = true, help_heading = "Compression & Context")]
     pub no_dedup: bool,
 
     /// Disable fuzzy/structural duplicate collapsing (keeps exact consecutive dedup).
-    #[arg(long, global = true)]
+    #[arg(long, global = true, help_heading = "Compression & Context")]
     pub no_fuzzy_dedup: bool,
 
     /// Disable all secret redaction.
-    #[arg(long, global = true)]
+    #[arg(long, global = true, help_heading = "Secret Redaction")]
     pub no_redact: bool,
 
     /// Disable Shannon entropy secret detection (keeps regex rules active).
-    #[arg(long, global = true)]
+    #[arg(long, global = true, help_heading = "Secret Redaction")]
     pub no_entropy: bool,
 
     /// Lines preserved before each detected error/panic/failure line.
-    #[arg(long, value_name = "N", global = true)]
+    #[arg(
+        long,
+        value_name = "N",
+        global = true,
+        help_heading = "Compression & Context"
+    )]
     pub context_before: Option<usize>,
 
     /// Lines preserved after each detected error/panic/failure line.
-    #[arg(long, value_name = "N", global = true)]
+    #[arg(
+        long,
+        value_name = "N",
+        global = true,
+        help_heading = "Compression & Context"
+    )]
     pub context_after: Option<usize>,
 
     /// Hard maximum output lines (prioritizing protected error context and summaries).
-    #[arg(long, value_name = "N", global = true)]
+    #[arg(
+        long,
+        value_name = "N",
+        global = true,
+        help_heading = "Compression & Context"
+    )]
     pub max_lines: Option<usize>,
 
     /// Shannon entropy threshold (bits/char) for high-entropy token detection (2.0..=6.0).
-    #[arg(long, value_name = "BITS", global = true)]
+    #[arg(
+        long,
+        value_name = "BITS",
+        global = true,
+        help_heading = "Secret Redaction"
+    )]
     pub entropy_threshold: Option<f64>,
 
     /// Placeholder style for redacted secrets (`labeled`, `indexed`, `minimal`).
-    #[arg(long, value_enum, global = true)]
+    #[arg(long, value_enum, global = true, help_heading = "Secret Redaction")]
     pub redact_style: Option<CliRedactStyle>,
 
     /// Add a custom redaction regex in `NAME=REGEX` format (repeatable).
-    #[arg(long = "custom-rule", value_name = "NAME=REGEX", global = true)]
+    #[arg(
+        long = "custom-rule",
+        value_name = "NAME=REGEX",
+        global = true,
+        help_heading = "Secret Redaction"
+    )]
     pub custom_rules: Vec<String>,
 
     /// Add a regex pattern for values that must never be redacted (repeatable).
-    #[arg(long = "allowlist", value_name = "REGEX", global = true)]
+    #[arg(
+        long = "allowlist",
+        value_name = "REGEX",
+        global = true,
+        help_heading = "Secret Redaction"
+    )]
     pub allowlist: Vec<String>,
 
     /// Token estimation algorithm (`bpe-approx` or `chars4`).
-    #[arg(long, value_enum, global = true)]
+    #[arg(long, value_enum, global = true, help_heading = "Token Estimation")]
     pub token_estimator: Option<CliTokenEstimator>,
 }
 
@@ -314,12 +370,34 @@ impl ScrubArgs {
 /// Entry point invoked by `main.rs`.
 pub fn run() -> ExitCode {
     let cli = Cli::parse();
+    let no_color = cli.scrub.no_color;
+    let no_redact = cli.scrub.no_redact;
     match execute(cli) {
         Ok(code) => code,
         Err(err) => {
-            let _ = writeln!(io::stderr(), "agentscrub: {err}");
+            let use_color = crate::stats::stderr_supports_color(no_color);
+            let formatted = format_cli_diagnostic(&err.to_string(), !no_redact, use_color);
+            let _ = writeln!(io::stderr(), "{formatted}");
             ExitCode::FAILURE
         }
+    }
+}
+
+/// Formats a CLI error diagnostic safely, stripping terminal escape/`BiDi` injection and redacting
+/// accidental secret tokens while applying restrained Aegis Native styling only on color TTYs.
+pub(crate) fn format_cli_diagnostic(raw_msg: &str, redact_secrets: bool, color: bool) -> String {
+    let sanitized = crate::ansi::sanitize_terminal_text(raw_msg);
+    let safe_msg = if redact_secrets {
+        crate::redact::Redactor::from_config(&ScrubConfig::default())
+            .map_or(sanitized.clone(), |r| r.redact(&sanitized).text)
+    } else {
+        sanitized
+    };
+    let clean = safe_msg.replace('\n', " ");
+    if color {
+        format!("\x1b[1magentscrub\x1b[0m: \x1b[31merror\x1b[0m: {clean}")
+    } else {
+        format!("agentscrub: error: {clean}")
     }
 }
 
@@ -368,21 +446,11 @@ fn execute(cli: Cli) -> Result<ExitCode, ScrubError> {
             if cli.scrub.json {
                 serde_json::to_writer_pretty(&mut payload, &analysis)?;
                 writeln!(payload)?;
-            } else if analysis.total_secrets == 0 {
-                writeln!(payload, "AgentScrub Audit: 0 secrets detected.")?;
             } else {
-                writeln!(
-                    payload,
-                    "AgentScrub Audit: {} secret(s) detected:",
-                    analysis.total_secrets
-                )?;
-                for finding in &analysis.findings {
-                    writeln!(
-                        payload,
-                        "  line {:>5}: {} -> {}",
-                        finding.line, finding.rule, finding.placeholder
-                    )?;
-                }
+                let use_color = cli.scrub.output.is_none()
+                    && crate::stats::stdout_supports_color(cli.scrub.no_color);
+                let formatted = crate::stats::format_audit_human(&analysis, use_color);
+                payload.extend_from_slice(formatted.as_bytes());
             }
 
             if let Some(ref out_path) = cli.scrub.output {
@@ -449,8 +517,9 @@ fn emit_result(result: &crate::pipeline::ScrubResult, args: &ScrubArgs) -> Resul
         serde_json::to_writer(&mut stderr, &result.stats)?;
         writeln!(stderr)?;
     } else if args.stats {
+        let use_color = crate::stats::stderr_supports_color(args.no_color);
         let mut stderr = io::stderr().lock();
-        write!(stderr, "{}", result.stats.format_human())?;
+        write!(stderr, "{}", result.stats.format_human_styled(use_color))?;
     }
 
     Ok(())

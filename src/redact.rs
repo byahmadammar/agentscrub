@@ -6,7 +6,7 @@
 //! false positives on file paths, UUIDs, git SHAs, digests, and code identifiers.
 
 use crate::config::{RedactStyle, ScrubConfig, ScrubError};
-use regex::Regex;
+use regex::{Regex, RegexBuilder};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::LazyLock;
 
@@ -65,16 +65,16 @@ struct BuiltinRule {
 
 static BUILTIN_RULES: LazyLock<Vec<BuiltinRule>> = LazyLock::new(|| {
     let defs: &[(&str, &str, Option<usize>, bool)] = &[
-        // 1. Multi-line PEM & PuTTY private keys (complete, head-truncated, or tail-truncated)
+        // 1. Multi-line PEM, PGP & PuTTY private keys (complete, head-truncated, or tail-truncated)
         (
             "PRIVATE_KEY",
-            r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----(?:[\s\S]*?-----END (?:[A-Z0-9]+ )*PRIVATE KEY-----|(?:\r?\n(?:[A-Za-z0-9+/=]{16,}|Proc-Type:[^\r\n]*|DEK-Info:[^\r\n]*|[ \t]*))+)",
+            r"-----BEGIN (?:[A-Z0-9-]+ )*PRIVATE KEY(?: BLOCK)?-----(?:[\s\S]*?-----END (?:[A-Z0-9-]+ )*PRIVATE KEY(?: BLOCK)?-----|(?:\r?\n|(?:\\r)?\\n)(?:[ \t]*(?:[A-Za-z0-9+/=]{16,}|[A-Za-z0-9+/]{2,15}={1,2}|=[A-Za-z0-9+/]{4}|(?:Proc-Type|DEK-Info|Version|Comment|Hash|Charset):[^\r\n\\]+)(?:(?:(?:\r?\n|(?:\\r)?\\n)[ \t]*)*(?:\r?\n|(?:\\r)?\\n)[ \t]*(?:[A-Za-z0-9+/=]{16,}|[A-Za-z0-9+/]{2,15}={1,2}|=[A-Za-z0-9+/]{4}|(?:Proc-Type|DEK-Info|Version|Comment|Hash|Charset):[^\r\n\\]+))*))",
             None,
             false,
         ),
         (
             "PRIVATE_KEY",
-            r"(?:[A-Za-z0-9+/=]{16,}\r?\n)+-----END (?:[A-Z0-9]+ )*PRIVATE KEY-----",
+            r"(?:[ \t]*(?:[A-Za-z0-9+/=]{16,}|[A-Za-z0-9+/]{2,15}={1,2}|=[A-Za-z0-9+/]{4})(?:\r?\n|(?:\\r)?\\n))+(?:[ \t]*[A-Za-z0-9+/=]{2,80}(?:\r?\n|(?:\\r)?\\n))?[ \t]*-----END (?:[A-Z0-9-]+ )*PRIVATE KEY(?: BLOCK)?-----",
             None,
             false,
         ),
@@ -93,6 +93,12 @@ static BUILTIN_RULES: LazyLock<Vec<BuiltinRule>> = LazyLock::new(|| {
         (
             "PUTTY_PRIVATE_KEY",
             r"PuTTY-User-Key-File-\d+:\s*[^\r\n]+(?:\r?\n(?:(?:Encryption|Comment|Public-Lines|Private-Lines|Key-Derivation|Argon2-[A-Za-z]+|Private-MAC|Private-Hash):[^\r\n]*|[A-Za-z0-9+/=]{16,80}))+",
+            None,
+            false,
+        ),
+        (
+            "PUTTY_PRIVATE_KEY",
+            r"(?:[ \t]*Private-Lines:\s*\d+\r?\n)?(?:[ \t]*[A-Za-z0-9+/=]{16,80}\r?\n)+(?:[ \t]*[A-Za-z0-9+/=]{2,80}\r?\n)?[ \t]*(?:Private-MAC|Private-Hash):\s*[0-9a-fA-F]{32,}",
             None,
             false,
         ),
@@ -290,10 +296,16 @@ static BUILTIN_RULES: LazyLock<Vec<BuiltinRule>> = LazyLock::new(|| {
             false,
         ),
         ("MAILGUN_KEY", r"\bkey-[0-9a-zA-Z]{32}\b", None, false),
-        // 6. JWT tokens (including compact short-payload JWTs) & bcrypt hashes
+        // 6. JWT / JWE tokens (including 5-part JWEs, compact short-payload JWTs, and unsigned alg=none JWTs) & bcrypt hashes
         (
             "JWT_TOKEN",
-            r"\beyJ[A-Za-z0-9_\-]{4,}\.eyJ[A-Za-z0-9_\-]{4,}\.[A-Za-z0-9_\-]{16,}\b",
+            r"\beyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]*\.[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\b",
+            None,
+            false,
+        ),
+        (
+            "JWT_TOKEN",
+            r"\beyJ[A-Za-z0-9_\-]{4,}\.eyJ[A-Za-z0-9_\-]{4,}\.[A-Za-z0-9_\-]{8,}\b|\beyJ[A-Za-z0-9_\-]{6,}\.eyJ[A-Za-z0-9_\-]{10,}\.",
             None,
             false,
         ),
@@ -354,30 +366,68 @@ static COOKIE_HEADER_RE: LazyLock<Regex> = LazyLock::new(|| {
 /// Catch-all secret key-value assignment rules (run after specific signatures and user custom rules).
 static GENERIC_SECRET_RULES: LazyLock<Vec<BuiltinRule>> = LazyLock::new(|| {
     vec![
-        // Double-quoted password/passphrase values (strictly `"..."` so embedded `'` never truncates)
+        // Double-quoted password/secret/token assignments & CLI flags (strictly `"..."` so embedded `'` never truncates)
         BuiltinRule {
             name: "GENERIC_SECRET",
             regex: Regex::new(
-                r#"(?i)["']?\b[A-Z0-9_-]*?(?:PASSWORD|PASSWD|PASSPHRASE|DB[_-]?PASS(?:WORD)?)\b["']?\s*(?:=|:)\s*"([^"\r\n]{6,128})""#,
+                r#"(?i)(?:["']?\b[A-Z0-9_-]*?(?:PASSWORD|PASSWD|PASSPHRASE|DB[_-]?PASS(?:WORD)?|CLIENT[_-]?SECRET|WEBHOOK[_-]?SECRET|SIGNING[_-]?KEY|ENCRYPTION[_-]?KEY|PRIVATE[_-]?KEY|API[_-]?KEY|AUTH[_-]?TOKEN|ACCESS[_-]?TOKEN|REFRESH[_-]?TOKEN|BEARER[_-]?TOKEN)\b["']?\s*(?:=|:)\s*|--(?:password|passwd|passphrase|secret|api-key|token|auth-token)(?:=|\s+))"([^"\r\n]{6,128})""#,
             )
             .expect("valid double-quoted password regex"),
             secret_group: Some(1),
             skip_placeholders: true,
         },
-        // Single-quoted password/passphrase values (strictly `'...'` so embedded `"` never truncates)
+        // Single-quoted password/secret/token assignments & CLI flags (strictly `'...'` so embedded `"` never truncates)
         BuiltinRule {
             name: "GENERIC_SECRET",
             regex: Regex::new(
-                r#"(?i)["']?\b[A-Z0-9_-]*?(?:PASSWORD|PASSWD|PASSPHRASE|DB[_-]?PASS(?:WORD)?)\b["']?\s*(?:=|:)\s*'([^'\r\n]{6,128})'"#,
+                r#"(?i)(?:["']?\b[A-Z0-9_-]*?(?:PASSWORD|PASSWD|PASSPHRASE|DB[_-]?PASS(?:WORD)?|CLIENT[_-]?SECRET|WEBHOOK[_-]?SECRET|SIGNING[_-]?KEY|ENCRYPTION[_-]?KEY|PRIVATE[_-]?KEY|API[_-]?KEY|AUTH[_-]?TOKEN|ACCESS[_-]?TOKEN|REFRESH[_-]?TOKEN|BEARER[_-]?TOKEN)\b["']?\s*(?:=|:)\s*|--(?:password|passwd|passphrase|secret|api-key|token|auth-token)(?:=|\s+))'([^'\r\n]{6,128})'"#,
             )
             .expect("valid single-quoted password regex"),
+            secret_group: Some(1),
+            skip_placeholders: true,
+        },
+        // Outer-quoted argv secret flags/assignments (`"--password=my super secret"` / `'API_KEY=my super secret'`)
+        BuiltinRule {
+            name: "GENERIC_SECRET",
+            regex: Regex::new(
+                r#"(?i)"(?:--(?:password|passwd|passphrase|secret|api-key|token|auth-token)|[A-Z0-9_-]*?(?:PASSWORD|PASSWD|PASSPHRASE|DB[_-]?PASS(?:WORD)?|CLIENT[_-]?SECRET|API[_-]?KEY|AUTH[_-]?TOKEN|ACCESS[_-]?TOKEN))=([^"\r\n]{6,128})""#,
+            )
+            .expect("valid outer-double-quoted secret regex"),
             secret_group: Some(1),
             skip_placeholders: true,
         },
         BuiltinRule {
             name: "GENERIC_SECRET",
             regex: Regex::new(
-                r#"(?i)(?:["']?(?:[A-Z0-9_-]*?(?:API[_-]?KEY|SECRET(?:[_-]?KEY)?|ACCESS[_-]?TOKEN|REFRESH[_-]?TOKEN|AUTH[_-]?TOKEN|PRIVATE[_-]?KEY|CLIENT[_-]?SECRET|PASSWORD|PASSWD|WEBHOOK[_-]?SECRET|SIGNING[_-]?KEY|ENCRYPTION[_-]?KEY|BEARER[_-]?TOKEN|DB[_-]?PASS(?:WORD)?|TOKEN))["']?\s*(?:=|:)\s*['"]?|--(?:token|api-key|secret|password|auth-token)(?:=|\s+)['"]?)([^\s'",;}\]]{8,})"#,
+                r"(?i)'(?:--(?:password|passwd|passphrase|secret|api-key|token|auth-token)|[A-Z0-9_-]*?(?:PASSWORD|PASSWD|PASSPHRASE|DB[_-]?PASS(?:WORD)?|CLIENT[_-]?SECRET|API[_-]?KEY|AUTH[_-]?TOKEN|ACCESS[_-]?TOKEN))=([^'\r\n]{6,128})'",
+            )
+            .expect("valid outer-single-quoted secret regex"),
+            secret_group: Some(1),
+            skip_placeholders: true,
+        },
+        // Unterminated quoted secrets (e.g. closing quote swallowed by an unterminated C1/OSC sequence or line truncation)
+        BuiltinRule {
+            name: "GENERIC_SECRET",
+            regex: Regex::new(
+                r#"(?i)(?:["']?\b[A-Z0-9_-]*?(?:PASSWORD|PASSWD|PASSPHRASE|DB[_-]?PASS(?:WORD)?|CLIENT[_-]?SECRET|WEBHOOK[_-]?SECRET|SIGNING[_-]?KEY|ENCRYPTION[_-]?KEY|PRIVATE[_-]?KEY|API[_-]?KEY|AUTH[_-]?TOKEN|ACCESS[_-]?TOKEN|REFRESH[_-]?TOKEN|BEARER[_-]?TOKEN)\b["']?\s*(?:=|:)\s*|--(?:password|passwd|passphrase|secret|api-key|token|auth-token)(?:=|\s+))"([^"\r\n]{6,128})(?:\r|\n|$)"#,
+            )
+            .expect("valid unterminated double-quoted secret regex"),
+            secret_group: Some(1),
+            skip_placeholders: true,
+        },
+        BuiltinRule {
+            name: "GENERIC_SECRET",
+            regex: Regex::new(
+                r#"(?i)(?:["']?\b[A-Z0-9_-]*?(?:PASSWORD|PASSWD|PASSPHRASE|DB[_-]?PASS(?:WORD)?|CLIENT[_-]?SECRET|WEBHOOK[_-]?SECRET|SIGNING[_-]?KEY|ENCRYPTION[_-]?KEY|PRIVATE[_-]?KEY|API[_-]?KEY|AUTH[_-]?TOKEN|ACCESS[_-]?TOKEN|REFRESH[_-]?TOKEN|BEARER[_-]?TOKEN)\b["']?\s*(?:=|:)\s*|--(?:password|passwd|passphrase|secret|api-key|token|auth-token)(?:=|\s+))'([^'\r\n]{6,128})(?:\r|\n|$)"#,
+            )
+            .expect("valid unterminated single-quoted secret regex"),
+            secret_group: Some(1),
+            skip_placeholders: true,
+        },
+        BuiltinRule {
+            name: "GENERIC_SECRET",
+            regex: Regex::new(
+                r#"(?i)(?:["']?(?:[A-Z0-9_-]*?(?:API[_-]?KEY|SECRET(?:[_-]?KEY)?|ACCESS[_-]?TOKEN|REFRESH[_-]?TOKEN|AUTH[_-]?TOKEN|PRIVATE[_-]?KEY|CLIENT[_-]?SECRET|PASSWORD|PASSWD|PASSPHRASE|WEBHOOK[_-]?SECRET|SIGNING[_-]?KEY|ENCRYPTION[_-]?KEY|BEARER[_-]?TOKEN|DB[_-]?PASS(?:WORD)?|TOKEN))["']?\s*(?:=|:)\s*['"]?|--(?:token|api-key|secret|password|passwd|passphrase|auth-token)(?:=|\s+)['"]?)([^\s'",;}\]]{8,})"#,
             )
             .expect("valid generic secret regex"),
             secret_group: Some(1),
@@ -415,17 +465,29 @@ struct SpanReplacement {
     raw_secret: String,
 }
 
+const USER_REGEX_SIZE_LIMIT: usize = 4 * 1024 * 1024;
+
 impl Redactor {
     /// Compiles a new [`Redactor`] from [`ScrubConfig`].
     pub fn from_config(config: &ScrubConfig) -> Result<Self, ScrubError> {
         config.validate()?;
 
+        if config.redact_secrets {
+            let _ = LazyLock::force(&BUILTIN_RULES);
+            let _ = LazyLock::force(&COOKIE_HEADER_RE);
+            let _ = LazyLock::force(&GENERIC_SECRET_RULES);
+        }
+
         let mut custom_rules = Vec::with_capacity(config.custom_rules.len());
         for rule in &config.custom_rules {
-            let regex = Regex::new(&rule.pattern).map_err(|source| ScrubError::InvalidRegex {
-                name: rule.name.clone(),
-                source,
-            })?;
+            let regex = RegexBuilder::new(&rule.pattern)
+                .size_limit(USER_REGEX_SIZE_LIMIT)
+                .dfa_size_limit(USER_REGEX_SIZE_LIMIT)
+                .build()
+                .map_err(|source| ScrubError::InvalidRegex {
+                    name: rule.name.clone(),
+                    source,
+                })?;
             custom_rules.push(CompiledCustomRule {
                 name: normalize_rule_name(&rule.name),
                 regex,
@@ -434,10 +496,14 @@ impl Redactor {
 
         let mut allowlist = Vec::with_capacity(config.allowlist.len());
         for (idx, pattern) in config.allowlist.iter().enumerate() {
-            let regex = Regex::new(pattern).map_err(|source| ScrubError::InvalidRegex {
-                name: format!("allowlist[{idx}]"),
-                source,
-            })?;
+            let regex = RegexBuilder::new(pattern)
+                .size_limit(USER_REGEX_SIZE_LIMIT)
+                .dfa_size_limit(USER_REGEX_SIZE_LIMIT)
+                .build()
+                .map_err(|source| ScrubError::InvalidRegex {
+                    name: format!("allowlist[{idx}]"),
+                    source,
+                })?;
             allowlist.push(regex);
         }
 
@@ -466,10 +532,10 @@ impl Redactor {
             };
         }
 
-        // When ANSI sequences are still present (e.g., `--preset redact-only` or `--no-ansi`),
-        // scan an ANSI-stripped view so SGR codes ending in `m` never break `\b` word boundaries
-        // or entropy tokenization, then map matched spans back onto `input` to preserve styling.
-        let stripped_with_map = if input.as_bytes().contains(&0x1B) || input.contains('\u{009B}') {
+        // Fast check for ANSI/C1 escapes, BiDi overrides, zero-width format characters, or stray
+        // C0/NUL bytes that could split tokens or smuggle secrets past regex boundaries.
+        let has_escape_or_smuggling = needs_smuggling_or_ansi_view(input);
+        let stripped_with_map = if has_escape_or_smuggling {
             Some(crate::ansi::strip_ansi_with_byte_map(input))
         } else {
             None
@@ -478,7 +544,104 @@ impl Redactor {
             .as_ref()
             .map_or(input, |(stripped, _)| stripped.as_str());
 
+        let mut spans = self.collect_spans_in_view(scan_input);
+
+        if let Some((_, ref byte_map)) = stripped_with_map {
+            let mut input_occupied = OccupiedSpans::default();
+            for span in &mut spans {
+                map_span_to_input(input, byte_map, span);
+                input_occupied.insert(span.start, span.end);
+            }
+
+            // When 7-bit or 8-bit string-control sequences (`OSC`, `DCS`, `SOS`, `PM`, `APC`)
+            // are present (e.g., `--no-ansi`, `--preset redact-only`, or `analyze_secrets`),
+            // also scan an OSC-preserving view so secrets inside OSC-8 URLs or titles never escape.
+            if has_string_control_escape(input) {
+                let (osc_view, osc_map) =
+                    crate::ansi::strip_invisible_preserving_osc_with_byte_map(input);
+                for mut extra in self.collect_spans_in_view(&osc_view) {
+                    map_span_to_input(input, &osc_map, &mut extra);
+                    if extra.start < extra.end && !input_occupied.overlaps(extra.start, extra.end) {
+                        input_occupied.insert(extra.start, extra.end);
+                        spans.push(extra);
+                    }
+                }
+            }
+        }
+
+        if spans.is_empty() {
+            return RedactOutput {
+                text: input.to_string(),
+                total_redactions: 0,
+                redactions_by_rule: BTreeMap::new(),
+                findings: Vec::new(),
+            };
+        }
+
+        // Sort spans by start offset for single-pass deterministic reconstruction.
+        spans.sort_by_key(|s| s.start);
+
+        let line_starts = compute_line_starts(input);
+        let mut out = String::with_capacity(input.len());
+        let mut cursor = 0usize;
+        let mut redactions_by_rule: BTreeMap<String, usize> = BTreeMap::new();
+        let mut findings: Vec<SecretFinding> = Vec::with_capacity(spans.len());
+
+        // Per-run correlation indices for `RedactStyle::Indexed`: `(rule, raw_secret) -> 1-based id`.
+        let mut indexed_ids: HashMap<(String, String), usize> = HashMap::new();
+        let mut next_rule_id: HashMap<String, usize> = HashMap::new();
+
+        for span in spans {
+            if span.start < cursor
+                || span.end <= span.start
+                || span.end > input.len()
+                || !input.is_char_boundary(span.start)
+                || !input.is_char_boundary(span.end)
+            {
+                continue;
+            }
+            out.push_str(&input[cursor..span.start]);
+
+            let placeholder = match self.style {
+                RedactStyle::Labeled => format!("[REDACTED:{}]", span.rule),
+                RedactStyle::Minimal => "[REDACTED]".to_string(),
+                RedactStyle::Indexed => {
+                    let key = (span.rule.clone(), span.raw_secret.clone());
+                    let id = *indexed_ids.entry(key).or_insert_with(|| {
+                        let counter = next_rule_id.entry(span.rule.clone()).or_insert(0);
+                        *counter += 1;
+                        *counter
+                    });
+                    format!("[REDACTED:{}#{id}]", span.rule)
+                }
+            };
+
+            out.push_str(&placeholder);
+            *redactions_by_rule.entry(span.rule.clone()).or_insert(0) += 1;
+            let line = byte_offset_to_line(&line_starts, span.start);
+            findings.push(SecretFinding {
+                rule: span.rule,
+                line,
+                placeholder,
+            });
+            cursor = span.end;
+        }
+        out.push_str(&input[cursor..]);
+
+        let total_redactions = findings.len();
+        RedactOutput {
+            text: out,
+            total_redactions,
+            redactions_by_rule,
+            findings,
+        }
+    }
+
+    fn collect_spans_in_view(&self, scan_input: &str) -> Vec<SpanReplacement> {
         let mut spans: Vec<SpanReplacement> = Vec::new();
+        if scan_input.is_empty() {
+            return spans;
+        }
 
         // Pre-record existing `[REDACTED...]` markers as protected spans so re-scrubbing is idempotent.
         let mut occupied = OccupiedSpans::default();
@@ -576,76 +739,7 @@ impl Redactor {
             self.collect_entropy_spans(scan_input, &mut occupied, &mut spans);
         }
 
-        if spans.is_empty() {
-            return RedactOutput {
-                text: input.to_string(),
-                total_redactions: 0,
-                redactions_by_rule: BTreeMap::new(),
-                findings: Vec::new(),
-            };
-        }
-
-        if let Some((_, ref byte_map)) = stripped_with_map {
-            for span in &mut spans {
-                if span.start < span.end && span.end <= byte_map.len() {
-                    span.start = byte_map[span.start];
-                    span.end = byte_map[span.end - 1] + 1;
-                }
-            }
-        }
-
-        // Sort spans by start offset for single-pass deterministic reconstruction.
-        spans.sort_by_key(|s| s.start);
-
-        let line_starts = compute_line_starts(input);
-        let mut out = String::with_capacity(input.len());
-        let mut cursor = 0usize;
-        let mut redactions_by_rule: BTreeMap<String, usize> = BTreeMap::new();
-        let mut findings: Vec<SecretFinding> = Vec::with_capacity(spans.len());
-
-        // Per-run correlation indices for `RedactStyle::Indexed`: `(rule, raw_secret) -> 1-based id`.
-        let mut indexed_ids: HashMap<(String, String), usize> = HashMap::new();
-        let mut next_rule_id: HashMap<String, usize> = HashMap::new();
-
-        for span in spans {
-            if span.start < cursor {
-                continue;
-            }
-            out.push_str(&input[cursor..span.start]);
-
-            let placeholder = match self.style {
-                RedactStyle::Labeled => format!("[REDACTED:{}]", span.rule),
-                RedactStyle::Minimal => "[REDACTED]".to_string(),
-                RedactStyle::Indexed => {
-                    let key = (span.rule.clone(), span.raw_secret.clone());
-                    let id = *indexed_ids.entry(key).or_insert_with(|| {
-                        let counter = next_rule_id.entry(span.rule.clone()).or_insert(0);
-                        *counter += 1;
-                        *counter
-                    });
-                    format!("[REDACTED:{}#{id}]", span.rule)
-                }
-            };
-
-            out.push_str(&placeholder);
-            *redactions_by_rule.entry(span.rule.clone()).or_insert(0) += 1;
-            let line = byte_offset_to_line(&line_starts, span.start);
-            findings.push(SecretFinding {
-                rule: span.rule,
-                line,
-                placeholder,
-            });
-            cursor = span.end;
-        }
-        out.push_str(&input[cursor..]);
-
-        let total_redactions = findings.len();
-        RedactOutput {
-            text: out,
-            total_redactions,
-            redactions_by_rule,
-            findings,
-        }
+        spans
     }
 
     fn is_allowlisted(&self, candidate: &str) -> bool {
@@ -1216,6 +1310,93 @@ fn byte_offset_to_line(line_starts: &[usize], offset: usize) -> usize {
         Ok(idx) => idx + 1,
         Err(idx) => idx,
     }
+}
+
+/// Fast byte-level precheck determining whether `input` may contain ANSI/C1 escapes, `BiDi`
+/// overrides, zero-width smuggling characters, or stray C0/NUL controls.
+fn needs_smuggling_or_ansi_view(input: &str) -> bool {
+    let bytes = input.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == 0x1B || b == 0x7F || (b < 0x20 && !matches!(b, b'\n' | b'\r' | b'\t')) {
+            return true;
+        }
+        if b >= 0xC2 {
+            // Check lead bytes of C1 (0xC2 0x80..=0x9F), U+00AD (0xC2 0xAD), U+034F (0xCD 0x8F),
+            // U+061C (0xD8 0x9C), U+180E (0xE1), U+200B..=U+2069 (0xE2), U+FE00..=U+FEFF (0xEF).
+            if matches!(b, 0xC2 | 0xCD | 0xD8 | 0xE1 | 0xE2 | 0xEF) {
+                if let Some(ch) = input[i..].chars().next() {
+                    if crate::ansi::is_invisible_smuggling_char(ch) || ch.is_control() {
+                        return true;
+                    }
+                    i += ch.len_utf8();
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Returns `true` only when `input` contains 7-bit (`ESC ]/P/X/^/_`) or 8-bit C1
+/// (`0x90/0x98/0x9D/0x9E/0x9F`) string-control introducers that could carry OSC/DCS payloads.
+fn has_string_control_escape(input: &str) -> bool {
+    let bytes = input.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == 0x1B
+            && i + 1 < bytes.len()
+            && matches!(bytes[i + 1], b']' | b'P' | b'X' | b'^' | b'_')
+        {
+            return true;
+        }
+        if b == 0xC2
+            && i + 1 < bytes.len()
+            && matches!(bytes[i + 1], 0x90 | 0x98 | 0x9D | 0x9E | 0x9F)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Maps a `[start, end)` span matched in a byte-mapped stripped view back onto valid UTF-8
+/// boundaries in `input`, snapping multi-byte lead offsets cleanly and absorbing any trailing
+/// `BiDi` or zero-width format characters clinging directly to the end of the secret.
+fn map_span_to_input(input: &str, byte_map: &[usize], span: &mut SpanReplacement) {
+    if span.start >= span.end || span.end > byte_map.len() {
+        span.start = 0;
+        span.end = 0;
+        return;
+    }
+    let mut orig_start = byte_map[span.start].min(input.len());
+    while orig_start > 0 && !input.is_char_boundary(orig_start) {
+        orig_start -= 1;
+    }
+
+    let mut orig_end = byte_map[span.end - 1].saturating_add(1).min(input.len());
+    while orig_end < input.len() && !input.is_char_boundary(orig_end) {
+        orig_end += 1;
+    }
+
+    // Absorb trailing BiDi overrides or zero-width format chars immediately clinging to the secret
+    // (e.g., `AKIA\u{202E}IOSFODNN7EXAMPLE\u{202C}`), without touching ZWJ (`\u{200D}`) or ANSI.
+    while orig_end < input.len() {
+        let Some(ch) = input[orig_end..].chars().next() else {
+            break;
+        };
+        if crate::ansi::is_bidi_control(ch)
+            || matches!(ch, '\u{00AD}' | '\u{200B}' | '\u{2060}' | '\u{FEFF}')
+        {
+            orig_end += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+
+    span.start = orig_start;
+    span.end = orig_end;
 }
 
 #[cfg(test)]
